@@ -158,59 +158,77 @@ export async function POST(req: NextRequest) {
     }
 
     const contentType = req.headers.get('content-type') || '';
-    if (!contentType.includes('multipart/form-data')) {
-      return NextResponse.json(
-        { success: false, message: 'Upload a video file from your device. Video URLs are not allowed.' },
-        { status: 400 }
-      );
-    }
-
-    const form = await req.formData();
-    const file = form.get('file') as File | null;
-    const title = String(form.get('title') || form.get('caption') || '').trim();
-    const description = String(form.get('description') || title).trim();
-
-    if (!file || file.size <= 0) {
-      return NextResponse.json({ success: false, message: 'Choose a video from your gallery or camera.' }, { status: 400 });
-    }
-    if (!title) {
-      return NextResponse.json({ success: false, message: 'Add a caption' }, { status: 400 });
-    }
-
-    const mimeType = coerceVideoMime(file);
-    if (!mimeType.startsWith('video/')) {
-      return NextResponse.json({ success: false, message: 'Choose an MP4, WebM, or MOV video file.' }, { status: 400 });
-    }
-
-    const buffer = Buffer.from(await file.arrayBuffer());
     const reelId = randomUUID();
     let videoUrl = '';
+    let title = '';
+    let description = '';
 
-    if (canWritePublicUploads()) {
-      try {
-        const { storageService } = await import('@/services/storageService');
-        const validation = storageService.validatePortfolioMedia(buffer.length, mimeType, 'VIDEO');
-        if (!validation.valid) {
-          return NextResponse.json({ success: false, message: validation.error }, { status: 400 });
+    if (contentType.includes('application/json')) {
+      const body = await req.json().catch(() => ({}));
+      title = String(body.title || body.caption || '').trim();
+      description = String(body.description || title).trim();
+      videoUrl = String(body.videoUrl || body.video_url || '').trim();
+
+      if (!title) {
+        return NextResponse.json({ success: false, message: 'Add a caption' }, { status: 400 });
+      }
+      if (!videoUrl) {
+        return NextResponse.json({ success: false, message: 'Video URL is required' }, { status: 400 });
+      }
+      if (videoUrl.startsWith('data:') || videoUrl.length > 2048 || !/^https?:\/\//i.test(videoUrl)) {
+        return NextResponse.json({ success: false, message: 'Invalid video URL provided' }, { status: 400 });
+      }
+    } else if (contentType.includes('multipart/form-data')) {
+      const form = await req.formData();
+      const file = form.get('file') as File | null;
+      title = String(form.get('title') || form.get('caption') || '').trim();
+      description = String(form.get('description') || title).trim();
+
+      if (!file || file.size <= 0) {
+        return NextResponse.json({ success: false, message: 'Choose a video from your gallery or camera.' }, { status: 400 });
+      }
+      if (!title) {
+        return NextResponse.json({ success: false, message: 'Add a caption' }, { status: 400 });
+      }
+
+      const mimeType = coerceVideoMime(file);
+      if (!mimeType.startsWith('video/')) {
+        return NextResponse.json({ success: false, message: 'Choose an MP4, WebM, or MOV video file.' }, { status: 400 });
+      }
+
+      const buffer = Buffer.from(await file.arrayBuffer());
+
+      if (canWritePublicUploads()) {
+        try {
+          const { storageService } = await import('@/services/storageService');
+          const validation = storageService.validatePortfolioMedia(buffer.length, mimeType, 'VIDEO');
+          if (!validation.valid) {
+            return NextResponse.json({ success: false, message: validation.error }, { status: 400 });
+          }
+          const stored = await storageService.saveFile(buffer, file.name || 'reel.mp4', mimeType, 'reels');
+          videoUrl = stored.url;
+        } catch (err: any) {
+          console.warn('[reels] disk save failed:', err?.message);
         }
-        const stored = await storageService.saveFile(buffer, file.name || 'reel.mp4', mimeType, 'reels');
-        videoUrl = stored.url;
-      } catch (err: any) {
-        console.warn('[reels] disk save failed:', err?.message);
       }
-    }
 
-    if (!videoUrl) {
-      try {
-        videoUrl = await saveReelBinary(reelId, buffer, mimeType, file.name || 'reel.mp4');
-      } catch (err: any) {
-        const msg = String(err?.message || 'Could not save video');
-        const tooBig = /max_allowed_packet|ER_NET_PACKET_TOO_LARGE|too large/i.test(msg);
-        return NextResponse.json(
-          { success: false, message: tooBig ? 'Video too large for server. Use a shorter clip.' : msg },
-          { status: tooBig ? 400 : 500 }
-        );
+      if (!videoUrl) {
+        try {
+          videoUrl = await saveReelBinary(reelId, buffer, mimeType, file.name || 'reel.mp4');
+        } catch (err: any) {
+          const msg = String(err?.message || 'Could not save video');
+          const tooBig = /max_allowed_packet|ER_NET_PACKET_TOO_LARGE|too large/i.test(msg);
+          return NextResponse.json(
+            { success: false, message: tooBig ? 'Video too large for server. Use a shorter clip.' : msg },
+            { status: tooBig ? 400 : 500 }
+          );
+        }
       }
+    } else {
+      return NextResponse.json(
+        { success: false, message: 'Unsupported Content-Type. Send application/json or multipart/form-data.' },
+        { status: 400 }
+      );
     }
 
     const vendorId = user.role === 'VENDOR' ? (await vendorIdForUser(user.id)) || user.vendor_id || null : null;
