@@ -184,7 +184,7 @@ export async function POST(req: NextRequest) {
       customerProfileId = 'prof_' + session.id;
       await query(
         `INSERT INTO customer_profiles (id, user_id, verification_status, profile_visibility)
-         VALUES (?, ?, 'UNVERIFIED', 'PUBLIC')
+         VALUES (?, ?, 'VERIFIED', 'PUBLIC')
          ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)`,
         [customerProfileId, session.id]
       );

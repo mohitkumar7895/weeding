@@ -132,6 +132,15 @@ function IconCameraPlus() {
   );
 }
 
+function IconTrash() {
+  return (
+    <svg viewBox="0 0 24 24" className="ig-ico">
+      <polyline points="3 6 5 6 21 6" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 export default function ReelsExperience({
   showComposer = true,
 }: {
@@ -142,6 +151,7 @@ export default function ReelsExperience({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [muted, setMuted] = useState(true);
+  const [currentUser, setCurrentUser] = useState<{ id?: string; role?: string; vendor_id?: string } | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [commentReel, setCommentReel] = useState<Reel | null>(null);
   const [comments, setComments] = useState<any[]>([]);
@@ -157,6 +167,7 @@ export default function ReelsExperience({
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const mutedRef = useRef(muted);
   const router = useRouter();
 
   const showToast = (line: string) => {
@@ -169,7 +180,11 @@ export default function ReelsExperience({
     try {
       const res = await fetch('/api/auth/me', { credentials: 'include' });
       const data = await res.json();
-      return Boolean(data.authenticated && data.user?.id);
+      if (data.authenticated && data.user?.id) {
+        setCurrentUser(data.user);
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -198,19 +213,34 @@ export default function ReelsExperience({
     const who = new URLSearchParams(window.location.search).get('user') || '';
     setAuthorFilter(who);
     load(who);
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.authenticated && d?.user) setCurrentUser(d.user);
+      })
+      .catch(() => {});
     return () => {
       if (toastTimer.current) clearTimeout(toastTimer.current);
     };
   }, []);
 
   useEffect(() => {
+    mutedRef.current = muted;
+    videoRefs.current.forEach((v) => {
+      if (v) v.muted = muted;
+    });
+  }, [muted]);
+
+  useEffect(() => {
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           const video = entry.target as HTMLVideoElement;
+          const idx = Number(video.dataset.index ?? -1);
           if (entry.isIntersecting) {
+            if (idx >= 0) setActiveIndex(idx);
             if (!video.currentSrc && !video.src) return;
-            video.muted = muted;
+            video.muted = mutedRef.current;
             video.play().catch(() => {});
           } else {
             video.pause();
@@ -221,7 +251,20 @@ export default function ReelsExperience({
     );
     videoRefs.current.forEach((v) => v && observer.observe(v));
     return () => observer.disconnect();
-  }, [reels, muted, activeIndex]);
+  }, [reels]);
+
+  useEffect(() => {
+    videoRefs.current.forEach((video, idx) => {
+      if (!video) return;
+      if (idx === activeIndex) {
+        if (!video.currentSrc && !video.src) return;
+        video.muted = mutedRef.current;
+        video.play().catch(() => {});
+      } else {
+        video.pause();
+      }
+    });
+  }, [activeIndex, reels]);
 
   const pickVideo = (file?: File) => {
     if (!file) return;
@@ -412,6 +455,24 @@ export default function ReelsExperience({
     }
   };
 
+  const deleteReel = async (reel: Reel) => {
+    try {
+      const res = await fetch(`/api/reels/${encodeURIComponent(reel.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.message || 'Could not delete reel');
+        return;
+      }
+      setReels((prev) => prev.filter((r) => r.id !== reel.id));
+      showToast('Reel deleted');
+    } catch (err: any) {
+      setError(err.message || 'Could not delete reel');
+    }
+  };
+
   const openAuthor = (reel: Reel) => {
     const pid = String(reel.profile_id || reel.author_user_id || reel.vendor_id || '').trim();
     if (!pid) return;
@@ -475,10 +536,17 @@ export default function ReelsExperience({
           }}
         >
           {reels.map((reel, index) => {
-            const nearby = Math.abs(index - activeIndex) <= 1;
+            const nearby = index >= activeIndex - 1 && index <= activeIndex + 2;
             const liked = Boolean(reel.liked_by_me);
             const saved = Boolean(reel.saved_by_me);
             const src = playableSrc(reel.video_url);
+            const isAdmin = currentUser?.role === 'SUPER_ADMIN' || currentUser?.role === 'ADMIN';
+            const canDelete = Boolean(
+              currentUser &&
+                (isAdmin ||
+                  (reel.author_user_id && reel.author_user_id === currentUser.id) ||
+                  (reel.vendor_id && currentUser.vendor_id && reel.vendor_id === currentUser.vendor_id))
+            );
             return (
               <article key={reel.id} className="ig-slide">
                 {nearby && src ? (
@@ -486,12 +554,20 @@ export default function ReelsExperience({
                     ref={(el) => {
                       videoRefs.current[index] = el;
                     }}
+                    data-index={index}
                     src={src}
                     poster={playableSrc(reel.thumbnail_url) || undefined}
+                    autoPlay={index === activeIndex}
                     loop
                     playsInline
                     muted={muted}
-                    preload={index === activeIndex ? 'metadata' : 'none'}
+                    preload={index === activeIndex || index === activeIndex + 1 ? 'auto' : 'metadata'}
+                    onCanPlay={(e) => {
+                      if (index === activeIndex && e.currentTarget.paused) {
+                        e.currentTarget.muted = mutedRef.current;
+                        e.currentTarget.play().catch(() => {});
+                      }
+                    }}
                     onError={(e) => {
                       const v = e.currentTarget;
                       v.removeAttribute('src');
@@ -533,6 +609,11 @@ export default function ReelsExperience({
                   <button type="button" onClick={() => setMuted((m) => !m)} aria-label="Audio">
                     <IconMute muted={muted} />
                   </button>
+                  {canDelete && (
+                    <button type="button" onClick={() => deleteReel(reel)} aria-label="Delete reel">
+                      <IconTrash />
+                    </button>
+                  )}
                 </div>
                 <div className="ig-meta">
                   <button

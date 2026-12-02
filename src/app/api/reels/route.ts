@@ -30,16 +30,7 @@ async function feedRows(viewerId?: string, authorId?: string) {
         r.status, r.created_at,
         COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
         COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
-        COALESCE(r.author_user_id, r.vendor_id) AS profile_id,
-        (
-          SELECT COUNT(*) FROM vendor_reels p
-          WHERE p.video_url NOT LIKE 'data:%'
-            AND CHAR_LENGTH(p.video_url) < 2048
-            AND (
-              (r.author_user_id IS NOT NULL AND p.author_user_id = r.author_user_id)
-              OR (r.author_user_id IS NULL AND p.vendor_id = r.vendor_id)
-            )
-        ) AS author_posts
+        COALESCE(r.author_user_id, r.vendor_id) AS profile_id
         ${extraSelect}
      FROM vendor_reels r
      LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)

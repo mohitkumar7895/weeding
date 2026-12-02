@@ -1215,7 +1215,7 @@ export default function VendorDashboardPage() {
       });
       const data = await res.json();
       if (data.success) {
-        setSuccessMsg('Onboarding dossier submitted for compliance review! Verified badge will activate upon approval.');
+        setSuccessMsg('Onboarding details submitted and verified automatically!');
         loadOnboardingAndDocs();
       } else {
         setError(data.message);

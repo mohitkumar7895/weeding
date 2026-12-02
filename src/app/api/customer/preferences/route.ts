@@ -165,7 +165,7 @@ export async function PUT(req: NextRequest) {
         profileId = 'prof_' + session.id;
         await query(
           `INSERT INTO customer_profiles (id, user_id, verification_status, profile_visibility)
-           VALUES (?, ?, 'UNVERIFIED', 'PUBLIC')
+           VALUES (?, ?, 'VERIFIED', 'PUBLIC')
            ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)`,
           [profileId, session.id]
         );

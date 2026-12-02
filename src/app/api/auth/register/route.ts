@@ -69,6 +69,7 @@ export async function POST(req: NextRequest) {
     const passwordHash = await hashPassword(password);
     const userRole = role === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
     let assignedVendorId: string | undefined = undefined;
+    let assignedProfileId: string | undefined = undefined;
 
     // Execute in transaction (with graceful standby if DB is offline)
     try {
@@ -83,10 +84,10 @@ export async function POST(req: NextRequest) {
       }
 
       await transaction(async (conn) => {
-        // 1. Insert into users
+        // 1. Insert into users (auto-verified upon registration)
         await conn.query(
           `INSERT INTO users (id, email, phone, password_hash, name, role, status, email_verified, phone_verified)
-           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', true, false)`,
+           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', true, true)`,
           [userId, email.toLowerCase(), phone || null, passwordHash, name, userRole]
         );
 
@@ -105,28 +106,28 @@ export async function POST(req: NextRequest) {
           [`cns_terms_${userId}`, userId, `cns_priv_${userId}`, userId]
         );
 
-        // 4. Role-specific profile initialization
+        // 4. Role-specific profile initialization (auto-verified without admin approval)
         if (userRole === 'CUSTOMER') {
-          const profileId = `prof_${userId}`;
+          assignedProfileId = `prof_${userId}`;
           await conn.query(
             `INSERT INTO customer_profiles (
                id, user_id, gender, date_of_birth, height_cm, marital_status, religion,
                education, profession, annual_income, state, city, about_me, verification_status, profile_visibility
-             ) VALUES (?, ?, 'OTHER', '1998-01-01', 165, 'NEVER_MARRIED', 'Hindu', 'Graduate', 'Professional', 1200000.00, 'Delhi', ?, 'Hello, I am looking for a life partner on WedWithMe.', 'UNVERIFIED', 'PUBLIC')`,
-            [profileId, userId, city]
+             ) VALUES (?, ?, 'OTHER', '1998-01-01', 165, 'NEVER_MARRIED', 'Hindu', 'Graduate', 'Professional', 1200000.00, 'Delhi', ?, 'Hello, I am looking for a life partner on WedWithMe.', 'VERIFIED', 'PUBLIC')`,
+            [assignedProfileId, userId, city]
           );
 
           // Partner preference
           await conn.query(
             `INSERT INTO partner_preferences (id, profile_id, min_age, max_age, min_height_cm, max_height_cm, preferred_religions, min_income, preferred_locations)
              VALUES (?, ?, 21, 35, 150, 190, 'Hindu', 800000.00, ?)`,
-            [`pref_${profileId}`, profileId, city]
+            [`pref_${assignedProfileId}`, assignedProfileId, city]
           );
         } else if (userRole === 'VENDOR') {
           assignedVendorId = `ven_${userId}`;
           await conn.query(
             `INSERT INTO vendors (id, user_id, business_name, category_id, city, address, description, starting_price, verification_status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'VERIFIED')`,
             [
               assignedVendorId,
               userId,
@@ -139,10 +140,10 @@ export async function POST(req: NextRequest) {
             ]
           );
 
-          // Initialize Vendor Onboarding Record with structured checklist
+          // Initialize Vendor Onboarding Record as auto-approved
           await conn.query(
-            `INSERT INTO vendor_onboarding (id, vendor_id, status, checklist_json)
-             VALUES (?, ?, 'DRAFT', ?)`,
+            `INSERT INTO vendor_onboarding (id, vendor_id, status, checklist_json, submitted_at, approved_at)
+             VALUES (?, ?, 'APPROVED', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
             [
               `onb_${assignedVendorId}`,
               assignedVendorId,
@@ -184,29 +185,25 @@ export async function POST(req: NextRequest) {
       name,
       role: userRole,
       vendor_id: assignedVendorId,
+      vendorId: assignedVendorId,
+      profile_id: assignedProfileId,
+      customerProfileId: assignedProfileId,
+      business_name: userRole === 'VENDOR' ? finalBusinessName : undefined,
     };
 
-    if (userRole === 'VENDOR') {
-      return NextResponse.json({
-        success: true,
-        message: 'Registration successful. Your account is pending admin verification.',
-        user: null, // Don't return user to prevent frontend login
-        data: { user: null },
-      });
-    }
-
-    // Generate JWT token for non-vendors (Customers)
+    // Generate JWT token for immediate login upon registration (both customers and vendors)
     const token = signToken({
       id: userId,
       email: email.toLowerCase(),
       name,
       role: userRole,
       vendor_id: assignedVendorId,
+      profile_id: assignedProfileId,
     });
 
     const response = NextResponse.json({
       success: true,
-      message: 'Registration successful',
+      message: 'Registration successful. Your account is verified and ready.',
       user: userObj,
       data: { user: userObj },
     });
@@ -218,6 +215,18 @@ export async function POST(req: NextRequest) {
       path: '/',
       maxAge: 60 * 60 * 24 * 7, // 7 days
     });
+
+    response.cookies.set(
+      'wwm_ui',
+      encodeURIComponent(JSON.stringify({ name, role: userRole })),
+      {
+        httpOnly: false,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 60 * 60 * 24 * 7,
+      }
+    );
 
     return response;
   } catch (error: any) {

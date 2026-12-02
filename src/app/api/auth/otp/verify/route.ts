@@ -47,12 +47,26 @@ export async function POST(req: Request) {
 
         if (users.length > 0) {
           user = users[0];
+          if (String(user.status || '').toUpperCase() === 'PENDING_VERIFICATION') {
+            await query(`UPDATE users SET status = 'ACTIVE', email_verified = true WHERE id = ?`, [user.id]).catch(() => {});
+          }
           const [vendorRows, profileRows] = await Promise.all([
-            query<any[]>(`SELECT id, business_name FROM vendors WHERE user_id = ? LIMIT 1`, [user.id]),
+            query<any[]>(`SELECT id, business_name, verification_status FROM vendors WHERE user_id = ? LIMIT 1`, [user.id]),
             query<any[]>(`SELECT id FROM customer_profiles WHERE user_id = ? LIMIT 1`, [user.id]),
           ]);
           vendorId = vendorRows.length > 0 ? vendorRows[0].id : undefined;
           profileId = profileRows.length > 0 ? profileRows[0].id : undefined;
+
+          if (String(user.role || '').toUpperCase() === 'VENDOR' && vendorRows.length > 0) {
+            if (vendorRows[0].verification_status === 'PENDING') {
+              await query(`UPDATE vendors SET verification_status = 'VERIFIED' WHERE id = ?`, [vendorRows[0].id]).catch(() => {});
+            } else if (vendorRows[0].verification_status === 'REJECTED' || vendorRows[0].verification_status === 'SUSPENDED') {
+              return NextResponse.json(
+                { success: false, message: 'Your vendor account is not active. Please contact support.' },
+                { status: 403 }
+              );
+            }
+          }
         }
       } catch (dbErr) {
         console.warn('[api/auth/otp/verify] DB query error:', dbErr);

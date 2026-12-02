@@ -112,6 +112,16 @@ app.prepare().then(() => {
     nextFn();
   });
 
+  // 4b. Serve uploaded media directly with Range streaming & long-lived caching
+  server.use(
+    '/uploads',
+    express.static(path.join(__dirname, 'public', 'uploads'), {
+      maxAge: '365d',
+      immutable: true,
+      acceptRanges: true,
+    })
+  );
+
   // 5. Catch-all Next.js request handler
   server.use((req, res) => {
     return handle(req, res);

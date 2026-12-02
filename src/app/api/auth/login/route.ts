@@ -182,6 +182,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (String(user.status || '').toUpperCase() === 'PENDING_VERIFICATION') {
+      try {
+        await query(`UPDATE users SET status = 'ACTIVE', email_verified = true WHERE id = ?`, [user.id]);
+      } catch {}
+    }
+
     let vendorRows: any[] = [];
     let profileRows: any[] = [];
     try {
@@ -189,14 +195,20 @@ export async function POST(req: NextRequest) {
       
       if (String(user.role).toUpperCase() === 'VENDOR' && vendorRows.length > 0) {
         if (vendorRows[0].verification_status === 'PENDING') {
-          return NextResponse.json(
-            { success: false, message: 'Your vendor account is pending admin verification. You will be able to log in once approved.' },
-            { status: 403 }
-          );
-        }
-        if (vendorRows[0].verification_status === 'REJECTED') {
+          await query(`UPDATE vendors SET verification_status = 'VERIFIED' WHERE id = ?`, [vendorRows[0].id]);
+          await query(
+            `UPDATE vendor_onboarding SET status = 'APPROVED', approved_at = COALESCE(approved_at, CURRENT_TIMESTAMP)
+             WHERE vendor_id = ? AND status IN ('DRAFT', 'UNDER_REVIEW', 'VERIFICATION_PENDING')`,
+            [vendorRows[0].id]
+          ).catch(() => {});
+        } else if (vendorRows[0].verification_status === 'REJECTED') {
           return NextResponse.json(
             { success: false, message: 'Your vendor account registration was rejected. Please contact support.' },
+            { status: 403 }
+          );
+        } else if (vendorRows[0].verification_status === 'SUSPENDED') {
+          return NextResponse.json(
+            { success: false, message: 'Your vendor account has been suspended. Please contact support.' },
             { status: 403 }
           );
         }

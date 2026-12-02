@@ -51,12 +51,13 @@ export async function GET(req: NextRequest) {
     let onboarding = onboardingRows.length ? onboardingRows[0] : null;
     if (!onboarding) {
       const id = `onb_${vendor.id}`;
+      const initialStatus = vendor.verification_status === 'VERIFIED' ? 'APPROVED' : 'DRAFT';
       await query(
         `INSERT INTO vendor_onboarding (id, vendor_id, status, checklist_json)
-         VALUES (?, ?, 'DRAFT', ?)`,
-        [id, vendor.id, JSON.stringify(updatedChecklist)]
+         VALUES (?, ?, ?, ?)`,
+        [id, vendor.id, initialStatus, JSON.stringify(updatedChecklist)]
       );
-      onboarding = { id, vendor_id: vendor.id, status: 'DRAFT', checklist_json: updatedChecklist };
+      onboarding = { id, vendor_id: vendor.id, status: initialStatus, checklist_json: updatedChecklist };
     } else {
       // Keep checklist_json synchronized in DB
       await query(
@@ -179,20 +180,21 @@ export async function PUT(req: NextRequest) {
         ]
       );
 
-      // 3. If submitting for review
+      // 3. Auto-approve onboarding submission without requiring manual admin review
       if (submit_for_review) {
         await conn.execute(
           `UPDATE vendor_onboarding SET 
-            status = 'UNDER_REVIEW',
+            status = 'APPROVED',
             rejection_reason = NULL,
-            submitted_at = CURRENT_TIMESTAMP,
+            submitted_at = COALESCE(submitted_at, CURRENT_TIMESTAMP),
+            approved_at = COALESCE(approved_at, CURRENT_TIMESTAMP),
             updated_at = CURRENT_TIMESTAMP
           WHERE vendor_id = ?`,
           [vendorId]
         );
 
         await conn.execute(
-          `UPDATE vendors SET verification_status = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          `UPDATE vendors SET verification_status = 'VERIFIED', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND verification_status != 'SUSPENDED'`,
           [vendorId]
         );
       }
@@ -208,7 +210,7 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({
       success: true,
       message: submit_for_review
-        ? 'Dossier successfully submitted for compliance review. You will be notified once reviewed.'
+        ? 'Onboarding details submitted and verified automatically.'
         : 'Vendor details updated successfully.',
     });
   } catch (error: any) {

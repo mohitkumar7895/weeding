@@ -150,13 +150,19 @@ export default function VendorRegisterPage() {
         throw new Error(data.message || 'Vendor registration failed. Please try again.');
       }
 
+      const loggedInUser = data.data?.user || data.user;
+      if (loggedInUser) {
+        setUser({
+          ...loggedInUser,
+          role: String(loggedInUser.role || 'VENDOR').trim().toUpperCase(),
+        });
+      }
       setSuccess(true);
-      // We don't set user state here because the vendor must be verified by admin first.
 
-      // Redirect to homepage after showing the success message
+      // Redirect to Vendor Suite after showing the success message
       setTimeout(() => {
-        router.push('/');
-      }, 3500);
+        router.push('/vendor');
+      }, 1500);
     } catch (err: any) {
       setError(err.message || 'Failed to complete registration.');
       setLoading(false);
@@ -232,8 +238,8 @@ export default function VendorRegisterPage() {
 
         {success && (
           <div style={{ background: 'rgba(56,161,105,0.2)', border: '1.5px solid #38a169', color: '#9ae6b4', padding: '16px 20px', borderRadius: '12px', marginBottom: '24px', fontSize: '14px', textAlign: 'center' }}>
-            <div style={{ fontSize: '16px', fontWeight: 'bold', marginBottom: '4px' }}>✓ Vendor Partner Account Created!</div>
-            <div>Your profile is currently under review. You can log in once an admin approves it. Redirecting to home...</div>
+            <div style={{ fontSize: '16px', fontWeight: 'bold', marginBottom: '4px' }}>✓ Vendor Partner Account Created &amp; Verified!</div>
+            <div>Your account is automatically verified and ready to use. Redirecting to your Vendor Suite...</div>
           </div>
         )}
 
@@ -481,11 +487,11 @@ export default function VendorRegisterPage() {
               opacity: loading || success ? 0.75 : 1,
             }}
           >
-            {loading ? 'Creating Vendor Partner Account...' : success ? '✓ Account Created — Awaiting Approval...' : 'Complete Vendor Registration'}
+            {loading ? 'Creating Vendor Partner Account...' : success ? '✓ Account Verified — Redirecting...' : 'Complete Vendor Registration'}
           </button>
 
           <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: '#a0aec0' }}>
-            Note: Newly registered vendors enter <strong>Pending Compliance</strong> status. Complete your KYC and Bank details inside to activate your storefront.
+            Note: Newly registered vendor accounts are <strong>automatically verified</strong> so you can log in and start managing your storefront immediately.
           </div>
         </form>
       </main>
