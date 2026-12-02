@@ -3,12 +3,13 @@ import { query, transaction } from '@/lib/db';
 import { hashPassword, signToken, logAudit } from '@/lib/auth';
 import { AuthRegisterSchema } from '@/lib/validation';
 import { checkRateLimit, getClientIp, safeErrorResponse } from '@/lib/security';
+import { findVendorCategory } from '@/lib/vendorCategories';
 
 export async function POST(req: NextRequest) {
   try {
     const ip = getClientIp(req);
-    // Rate limit: 3 registration attempts per 5 minutes
-    if (!checkRateLimit(`register_${ip}`, 3, 300000)) {
+    // Rate limit: 15 registration attempts per 5 minutes
+    if (!checkRateLimit(`register_${ip}`, 15, 300000)) {
       return NextResponse.json(
         { success: false, message: 'Too many registration attempts. Please try again later.' },
         { status: 429 }
@@ -19,9 +20,9 @@ export async function POST(req: NextRequest) {
     
     // Partially validate with Zod
     const parsed = AuthRegisterSchema.parse({
-      email: body.email,
+      email: typeof body.email === 'string' ? body.email.trim().toLowerCase() : body.email,
       password: body.password,
-      name: body.name,
+      name: typeof body.name === 'string' ? body.name.trim() : body.name,
       role: body.role || 'CUSTOMER',
     });
 
@@ -43,15 +44,23 @@ export async function POST(req: NextRequest) {
       startingPrice,
     } = body;
 
-    const finalBusinessName = business_name || businessName || name;
-    const finalCategoryId = category_id || categoryId || 'cat_photographers';
-    const finalStartingPrice = parseFloat(starting_price || startingPrice || '15000') || 15000.00;
+    const normalizedEmail = email.trim().toLowerCase();
+    const rawPhone = phone ? String(phone).replace(/[^0-9+]/g, '').trim() : '';
+    const normalizedPhone = rawPhone.length > 0 ? rawPhone.slice(0, 50) : null;
+    const normalizedCity = String(city || 'Delhi NCR').trim().slice(0, 50) || 'Delhi NCR';
+    const finalBusinessName = String(business_name || businessName || name).trim().slice(0, 191);
+    const requestedCategory = String(category_id || categoryId || 'cat_photographers').trim();
+    const resolvedCategoryId = findVendorCategory(requestedCategory)?.id || requestedCategory || 'cat_photographers';
+    const parsedPrice = parseFloat(starting_price || startingPrice || '15000');
+    const finalStartingPrice = Number.isFinite(parsedPrice) && parsedPrice >= 0
+      ? Math.min(99999999.99, parsedPrice)
+      : 15000.00;
 
     if (role === 'VENDOR') {
-      if (!phone) {
-        return NextResponse.json({ success: false, message: 'Mobile number is required for vendor registration' }, { status: 400 });
+      if (!normalizedPhone || normalizedPhone.replace(/\D/g, '').length < 10) {
+        return NextResponse.json({ success: false, message: 'Valid 10-digit mobile number is required for vendor registration' }, { status: 400 });
       }
-      if (!finalBusinessName || finalBusinessName.trim().length < 2) {
+      if (!finalBusinessName || finalBusinessName.length < 2) {
         return NextResponse.json({ success: false, message: 'Valid business name is required' }, { status: 400 });
       }
     }
@@ -59,7 +68,7 @@ export async function POST(req: NextRequest) {
     // If OTP was provided, verify and consume it
     if (otp) {
       const { consumeOtp } = await import('@/services/otpService');
-      const consumeResult = await consumeOtp(email, otp, 'REGISTER', otpToken);
+      const consumeResult = await consumeOtp(normalizedEmail, otp, 'REGISTER', otpToken);
       if (!consumeResult.success) {
         return NextResponse.json({ success: false, message: consumeResult.message }, { status: 400 });
       }
@@ -71,24 +80,43 @@ export async function POST(req: NextRequest) {
     let assignedVendorId: string | undefined = undefined;
     let assignedProfileId: string | undefined = undefined;
 
-    // Execute in transaction (with graceful standby if DB is offline)
-    try {
-      // Check if user already exists
-      const existingUsers = await query<any[]>(
-        'SELECT id FROM users WHERE email = ?',
-        [email.toLowerCase()]
-      );
+    // Check if email or phone already exists before starting transaction
+    const existingUsers = await query<any[]>(
+      normalizedPhone
+        ? 'SELECT id, email, phone FROM users WHERE LOWER(TRIM(email)) = ? OR TRIM(IFNULL(phone, "")) = ? LIMIT 1'
+        : 'SELECT id, email, phone FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1',
+      normalizedPhone ? [normalizedEmail, normalizedPhone] : [normalizedEmail]
+    );
 
-      if (existingUsers.length > 0) {
+    if (existingUsers.length > 0) {
+      const conflict = existingUsers[0];
+      if (String(conflict.email || '').trim().toLowerCase() === normalizedEmail) {
         return NextResponse.json({ success: false, message: 'An account with this email already exists' }, { status: 409 });
       }
+      return NextResponse.json(
+        { success: false, message: 'An account with this mobile number already exists. Please use a different mobile number or sign in.' },
+        { status: 409 }
+      );
+    }
 
+    let finalCategoryId = resolvedCategoryId;
+    if (userRole === 'VENDOR') {
+      const catRows = await query<any[]>('SELECT id FROM categories WHERE id = ? LIMIT 1', [resolvedCategoryId]);
+      if (catRows.length === 0) {
+        const fallbackCats = await query<any[]>('SELECT id FROM categories ORDER BY display_order ASC LIMIT 1');
+        if (fallbackCats.length > 0) {
+          finalCategoryId = fallbackCats[0].id;
+        }
+      }
+    }
+
+    try {
       await transaction(async (conn) => {
         // 1. Insert into users (auto-verified upon registration)
         await conn.query(
           `INSERT INTO users (id, email, phone, password_hash, name, role, status, email_verified, phone_verified)
            VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', true, true)`,
-          [userId, email.toLowerCase(), phone || null, passwordHash, name, userRole]
+          [userId, normalizedEmail, normalizedPhone, passwordHash, name, userRole]
         );
 
         // 2. Default Privacy Settings
@@ -114,14 +142,14 @@ export async function POST(req: NextRequest) {
                id, user_id, gender, date_of_birth, height_cm, marital_status, religion,
                education, profession, annual_income, state, city, about_me, verification_status, profile_visibility
              ) VALUES (?, ?, 'OTHER', '1998-01-01', 165, 'NEVER_MARRIED', 'Hindu', 'Graduate', 'Professional', 1200000.00, 'Delhi', ?, 'Hello, I am looking for a life partner on WedWithMe.', 'VERIFIED', 'PUBLIC')`,
-            [assignedProfileId, userId, city]
+            [assignedProfileId, userId, normalizedCity]
           );
 
           // Partner preference
           await conn.query(
             `INSERT INTO partner_preferences (id, profile_id, min_age, max_age, min_height_cm, max_height_cm, preferred_religions, min_income, preferred_locations)
              VALUES (?, ?, 21, 35, 150, 190, 'Hindu', 800000.00, ?)`,
-            [`pref_${assignedProfileId}`, assignedProfileId, city]
+            [`pref_${assignedProfileId}`, assignedProfileId, normalizedCity]
           );
         } else if (userRole === 'VENDOR') {
           assignedVendorId = `ven_${userId}`;
@@ -133,7 +161,7 @@ export async function POST(req: NextRequest) {
               userId,
               finalBusinessName,
               finalCategoryId,
-              city,
+              normalizedCity,
               address || null,
               description || null,
               finalStartingPrice,
@@ -167,7 +195,20 @@ export async function POST(req: NextRequest) {
         }
       });
     } catch (dbErr: any) {
-      console.warn('[register] DB transaction warning (offline standby):', dbErr.message);
+      if (dbErr?.code === 'ER_DUP_ENTRY') {
+        const msg = String(dbErr.message || '').toLowerCase();
+        if (msg.includes('phone')) {
+          return NextResponse.json(
+            { success: false, message: 'An account with this mobile number already exists. Please use a different mobile number or sign in.' },
+            { status: 409 }
+          );
+        }
+        return NextResponse.json(
+          { success: false, message: 'An account with this email already exists' },
+          { status: 409 }
+        );
+      }
+      throw dbErr;
     }
 
     await logAudit({

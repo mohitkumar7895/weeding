@@ -81,10 +81,11 @@ export function safeErrorResponse(error: any, defaultMessage = 'Internal Server 
   console.error('API Error:', error); // Log full error internally
   
   // Return a clean error to the client
+  const zodMsg = error?.name === 'ZodError' ? error?.issues?.[0]?.message : null;
   return NextResponse.json(
     { 
       success: false, 
-      message: error?.name === 'ZodError' ? 'Invalid input format' : defaultMessage,
+      message: zodMsg || (error?.name === 'ZodError' ? 'Invalid input format' : defaultMessage),
       ...(error?.name === 'ZodError' ? { issues: error.issues } : {})
     }, 
     { status: error?.name === 'ZodError' ? 400 : status }

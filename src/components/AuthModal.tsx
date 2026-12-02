@@ -283,6 +283,7 @@ export default function AuthModal({ isOpen, initialMode = 'login', onClose }: Au
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           name: name.trim(),
           email: email.trim().toLowerCase(),

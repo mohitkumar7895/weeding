@@ -8,7 +8,7 @@ export const AuthLoginSchema = z.object({
 
 export const AuthRegisterSchema = z.object({
   email: z.string().email("Invalid email format"),
-  password: z.string().min(8, "Password must be at least 8 characters").max(64, "Password too long"),
+  password: z.string().min(6, "Password must be at least 6 characters").max(64, "Password too long"),
   name: z.string().min(2, "Name must be at least 2 characters").max(100),
   role: z.enum(['CUSTOMER', 'VENDOR']),
 });
