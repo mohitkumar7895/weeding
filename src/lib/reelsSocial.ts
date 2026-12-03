@@ -4,7 +4,7 @@ import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
 
 let appliedGen = 0;
-const SCHEMA_GEN = 4;
+const SCHEMA_GEN = 5;
 let reelsEnsuring: Promise<void> | null = null;
 
 export async function ensureReelsSocialTables() {
@@ -69,6 +69,13 @@ async function runReelsEnsure() {
     `ALTER TABLE vendor_reels ADD COLUMN comments_count INT DEFAULT 0`,
     `ALTER TABLE vendor_reels ADD COLUMN shares_count INT DEFAULT 0`,
     `ALTER TABLE vendor_reels ADD COLUMN saves_count INT DEFAULT 0`,
+    `ALTER TABLE vendor_reels ADD COLUMN hls_url TEXT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN video_variants_json JSON NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN processing_status VARCHAR(20) NOT NULL DEFAULT 'uploaded'`,
+    `ALTER TABLE vendor_reels ADD COLUMN processing_error TEXT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN original_storage_path VARCHAR(512) NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN original_size_bytes BIGINT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN processed_at DATETIME NULL`,
   ];
   for (const sql of alters) {
     try {
@@ -126,6 +133,27 @@ async function runReelsEnsure() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS reel_processing_jobs (
+      id VARCHAR(36) PRIMARY KEY,
+      reel_id VARCHAR(36) NOT NULL UNIQUE,
+      owner_type VARCHAR(16) NOT NULL,
+      owner_id VARCHAR(64) NOT NULL,
+      source_url MEDIUMTEXT NOT NULL,
+      source_storage_path VARCHAR(512) NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'queued',
+      attempts INT NOT NULL DEFAULT 0,
+      max_attempts INT NOT NULL DEFAULT 3,
+      next_retry_at DATETIME NULL,
+      locked_by VARCHAR(100) NULL,
+      locked_at DATETIME NULL,
+      last_error TEXT NULL,
+      metrics_json JSON NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_rpj_status_retry (status, next_retry_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
   try {
     await query(`ALTER TABLE reel_likes MODIFY COLUMN reel_id VARCHAR(64) NOT NULL`);
     await query(`ALTER TABLE reel_likes MODIFY COLUMN user_id VARCHAR(64) NOT NULL`);
@@ -153,13 +181,16 @@ export async function insertVendorReel(row: {
   videoUrl: string;
   title: string;
   description: string;
+  originalStoragePath?: string | null;
+  originalSizeBytes?: number | null;
 }) {
   try {
     await query(
       `INSERT INTO vendor_reels (
          id, vendor_id, author_user_id, author_role, video_url, thumbnail_url, title, description,
-         status, is_approved, likes_count, comments_count, shares_count, views_count
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', TRUE, 0, 0, 0, 0)`,
+         status, is_approved, likes_count, comments_count, shares_count, views_count,
+         processing_status, original_storage_path, original_size_bytes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', TRUE, 0, 0, 0, 0, 'uploaded', ?, ?)`,
       [
         row.id,
         row.vendorId,
@@ -169,6 +200,8 @@ export async function insertVendorReel(row: {
         '',
         row.title.slice(0, 180),
         row.description,
+        row.originalStoragePath || null,
+        row.originalSizeBytes ?? null,
       ]
     );
     return;
@@ -180,6 +213,35 @@ export async function insertVendorReel(row: {
      VALUES (?, ?, ?, ?, ?, ?, TRUE)`,
     [row.id, row.vendorId || row.userId, row.videoUrl, '', row.title.slice(0, 180), row.description]
   );
+}
+
+export async function enqueueReelProcessingJob(params: {
+  reelId: string;
+  ownerType: 'CUSTOMER' | 'VENDOR';
+  ownerId: string;
+  sourceUrl: string;
+  sourceStoragePath?: string | null;
+}): Promise<{ jobId: string; enqueued: boolean }> {
+  const jobId = randomUUID();
+  try {
+    const res: any = await query(
+      `INSERT IGNORE INTO reel_processing_jobs (
+         id, reel_id, owner_type, owner_id, source_url, source_storage_path, status
+       ) VALUES (?, ?, ?, ?, ?, ?, 'queued')`,
+      [
+        jobId,
+        params.reelId,
+        params.ownerType,
+        params.ownerId,
+        params.sourceUrl,
+        params.sourceStoragePath || null,
+      ]
+    );
+    return { jobId, enqueued: Number(res?.affectedRows || 0) > 0 };
+  } catch (err: any) {
+    console.warn('[reels] enqueueReelProcessingJob warning:', err?.message);
+    return { jobId, enqueued: false };
+  }
 }
 
 function asRows(result: any): any[] {

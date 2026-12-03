@@ -1,13 +1,16 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { ensureReelsSocialTables } from '@/lib/reelsSocial';
+import { resolveReelRows } from '@/lib/reelsFormatter';
 
 export async function GET() {
   try {
     await ensureReelsSocialTables();
-    const reels = await query<any[]>(
-      `SELECT r.id, r.vendor_id, r.video_url, r.thumbnail_url, r.title, r.description, r.created_at,
-              r.likes_count, r.comments_count, r.shares_count,
+    const rawReels = await query<any[]>(
+      `SELECT r.id, r.vendor_id, r.author_user_id, r.author_role, r.video_url, r.thumbnail_url,
+              r.hls_url, r.video_variants_json, r.processing_status, r.original_storage_path,
+              r.title, r.description, r.created_at,
+              r.likes_count, r.comments_count, r.shares_count, COALESCE(r.saves_count, 0) AS saves_count,
               COALESCE(v.business_name, u.name) AS business_name,
               COALESCE(c.name, r.author_role, 'Member') AS category,
               v.city
@@ -21,7 +24,8 @@ export async function GET() {
        ORDER BY r.created_at DESC
        LIMIT 20`
     );
-    return NextResponse.json({ success: true, reels });
+    const reels = await resolveReelRows(rawReels);
+    return NextResponse.json({ success: true, reels, data: reels });
   } catch (error: any) {
     return NextResponse.json({ success: false, message: 'Failed to load reels feed', reels: [] }, { status: 500 });
   }

@@ -62,3 +62,94 @@ test('reels direct upload enforces 60 MB limit and valid mime types', () => {
   assert.equal(ALLOWED_MIMES.includes('application/octet-stream'), false);
 });
 
+test('reel path isolation enforces customer/vendor scoping and blocks traversal', () => {
+  const buildPath = (ownerType, ownerId, reelId, filename) => {
+    const folder = ownerType === 'VENDOR' ? 'vendor' : 'customer';
+    const safeOwner = String(ownerId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const safeReel = String(reelId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const ext = filename.endsWith('.webm') ? '.webm' : '.mp4';
+    return `reels-original/${folder}/${safeOwner}/${safeReel}${ext}`;
+  };
+  const isValidOwnerPath = (storagePath, ownerType, ownerId) => {
+    if (!storagePath || storagePath.includes('..')) return false;
+    const folder = ownerType === 'VENDOR' ? 'vendor' : 'customer';
+    const safeOwner = String(ownerId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    return Boolean(safeOwner) && storagePath.startsWith(`reels-original/${folder}/${safeOwner}/`);
+  };
+
+  const custPath = buildPath('CUSTOMER', 'usr_123', 'reel_abc', 'clip.mp4');
+  const vendPath = buildPath('VENDOR', 'ven_456', 'reel_xyz', 'promo.mp4');
+  assert.equal(custPath, 'reels-original/customer/usr_123/reel_abc.mp4');
+  assert.equal(vendPath, 'reels-original/vendor/ven_456/reel_xyz.mp4');
+  assert.equal(isValidOwnerPath(custPath, 'CUSTOMER', 'usr_123'), true);
+  assert.equal(isValidOwnerPath(custPath, 'VENDOR', 'ven_456'), false);
+  assert.equal(isValidOwnerPath('reels-original/customer/usr_123/../usr_999/a.mp4', 'CUSTOMER', 'usr_123'), false);
+});
+
+test('reel formatter preserves original MP4 fallback and exposes adaptive fields', () => {
+  const formatReel = (row) => {
+    let variants = null;
+    if (row.video_variants_json) {
+      variants = typeof row.video_variants_json === 'string'
+        ? JSON.parse(row.video_variants_json)
+        : row.video_variants_json;
+    }
+    const hlsUrl = row.hls_url || null;
+    const status = ['uploaded', 'processing', 'ready', 'failed'].includes(row.processing_status)
+      ? row.processing_status
+      : (hlsUrl ? 'ready' : 'uploaded');
+    return {
+      ...row,
+      hls_url: hlsUrl,
+      thumbnail_url: row.thumbnail_url || '',
+      video_variants: variants,
+      processing_status: status,
+    };
+  };
+
+  const legacy = formatReel({ id: 'r1', video_url: 'https://cdn.example/orig.mp4', title: 'Legacy' });
+  assert.equal(legacy.video_url, 'https://cdn.example/orig.mp4');
+  assert.equal(legacy.hls_url, null);
+  assert.equal(legacy.video_variants, null);
+  assert.equal(legacy.processing_status, 'uploaded');
+
+  const ready = formatReel({
+    id: 'r2',
+    video_url: 'https://cdn.example/orig.mp4',
+    hls_url: 'https://cdn.example/r2/master.m3u8',
+    thumbnail_url: 'https://cdn.example/r2/thumbnail.jpg',
+    video_variants_json: JSON.stringify({
+      '360p': 'https://cdn.example/r2/360p.mp4',
+      '480p': 'https://cdn.example/r2/480p.mp4',
+      '720p': 'https://cdn.example/r2/720p.mp4',
+    }),
+    processing_status: 'ready',
+  });
+  assert.equal(ready.hls_url, 'https://cdn.example/r2/master.m3u8');
+  assert.equal(ready.video_variants['480p'], 'https://cdn.example/r2/480p.mp4');
+  assert.equal(ready.processing_status, 'ready');
+});
+
+test('HLS master playlist and retry backoff helpers generate valid output', () => {
+  const presets = [
+    { label: '360p', width: 360, height: 640, bandwidth: 696000 },
+    { label: '480p', width: 480, height: 854, bandwidth: 1228000 },
+    { label: '720p', width: 720, height: 1280, bandwidth: 2328000 },
+  ];
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS'];
+  for (const p of presets) {
+    lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${p.bandwidth},RESOLUTION=${p.width}x${p.height},NAME="${p.label}"`);
+    lines.push(`${p.label}/index.m3u8`);
+  }
+  const master = lines.join('\n') + '\n';
+  assert.equal(master.includes('#EXTM3U'), true);
+  assert.equal(master.includes('360p/index.m3u8'), true);
+  assert.equal(master.includes('480p/index.m3u8'), true);
+  assert.equal(master.includes('720p/index.m3u8'), true);
+
+  const backoff = (attempts) => Math.min(1800, 30 * Math.pow(2, Math.max(1, attempts) - 1));
+  assert.equal(backoff(1), 30);
+  assert.equal(backoff(2), 60);
+  assert.equal(backoff(3), 120);
+});
+

@@ -2,10 +2,39 @@ import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
 import { ensureReelsSocialTables, vendorIdForUser } from '@/lib/reelsSocial';
+import { resolveReelRows } from '@/lib/reelsFormatter';
 import { storageService } from '@/services/storageService';
+import { deleteProcessedReelFolder, deleteStorageObjects } from '@/lib/supabaseStorage';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    await ensureReelsSocialTables();
+    const { id } = await params;
+    const rows = await query<any[]>(
+      `SELECT r.*, COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
+              COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
+              COALESCE(r.author_user_id, r.vendor_id) AS profile_id
+       FROM vendor_reels r
+       LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)
+       LEFT JOIN vendors v ON v.id = r.vendor_id
+       WHERE r.id = ? LIMIT 1`,
+      [id]
+    );
+    if (!rows.length) {
+      return NextResponse.json({ success: false, message: 'Reel not found' }, { status: 404 });
+    }
+    const [reel] = await resolveReelRows(rows);
+    return NextResponse.json({ success: true, reel, data: reel });
+  } catch (error: any) {
+    return NextResponse.json({ success: false, message: error.message || 'Could not load reel' }, { status: 500 });
+  }
+}
 
 export async function DELETE(
   req: NextRequest,
@@ -20,7 +49,7 @@ export async function DELETE(
 
     const { id } = await params;
     const rows = await query<any[]>(
-      `SELECT id, vendor_id, author_user_id, video_url FROM vendor_reels WHERE id = ? LIMIT 1`,
+      `SELECT id, vendor_id, author_user_id, video_url, original_storage_path FROM vendor_reels WHERE id = ? LIMIT 1`,
       [id]
     );
     const reel = rows[0];
@@ -44,6 +73,7 @@ export async function DELETE(
       query(`DELETE FROM reel_shares WHERE reel_id = ?`, [id]),
       query(`DELETE FROM reel_saves WHERE reel_id = ?`, [id]),
       query(`DELETE FROM reel_files WHERE reel_id = ?`, [id]),
+      query(`DELETE FROM reel_processing_jobs WHERE reel_id = ?`, [id]),
     ]);
 
     await query(`DELETE FROM vendor_reels WHERE id = ?`, [id]);
@@ -51,6 +81,11 @@ export async function DELETE(
     if (typeof reel.video_url === 'string' && reel.video_url.startsWith('/uploads/')) {
       await storageService.deleteFile(reel.video_url);
     }
+
+    if (reel.original_storage_path) {
+      await deleteStorageObjects([reel.original_storage_path]);
+    }
+    await deleteProcessedReelFolder(id);
 
     return NextResponse.json({ success: true, message: 'Reel deleted' });
   } catch (error: any) {

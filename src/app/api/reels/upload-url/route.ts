@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { getSessionUser } from '@/lib/auth';
 import { generateSupabaseUploadUrl, getSupabaseConfig } from '@/lib/supabaseStorage';
+import { vendorIdForUser } from '@/lib/reelsSocial';
 import { MAX_PORTFOLIO_VIDEO_SIZE } from '@/services/storageService';
 
 export const runtime = 'nodejs';
@@ -22,7 +24,7 @@ export async function POST(req: NextRequest) {
         {
           success: false,
           code: 'STORAGE_NOT_CONFIGURED',
-          message: 'Supabase storage is not configured. Please set SUPABASE_URL and SUPABASE_ANON_KEY.',
+          message: 'Supabase storage is not configured. Please set SUPABASE_URL and credentials.',
         },
         { status: 500 }
       );
@@ -32,10 +34,7 @@ export async function POST(req: NextRequest) {
     const { filename, mimeType, sizeBytes } = body;
 
     if (!filename || typeof filename !== 'string') {
-      return NextResponse.json(
-        { success: false, message: 'Filename is required' },
-        { status: 400 }
-      );
+      return NextResponse.json({ success: false, message: 'Filename is required' }, { status: 400 });
     }
 
     if (!mimeType || typeof mimeType !== 'string') {
@@ -47,10 +46,7 @@ export async function POST(req: NextRequest) {
 
     const size = Number(sizeBytes);
     if (!size || isNaN(size) || size <= 0) {
-      return NextResponse.json(
-        { success: false, message: 'Valid sizeBytes is required' },
-        { status: 400 }
-      );
+      return NextResponse.json({ success: false, message: 'Valid sizeBytes is required' }, { status: 400 });
     }
 
     if (size > MAX_PORTFOLIO_VIDEO_SIZE) {
@@ -63,15 +59,27 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Always derive ownership from authenticated session — never trust client-supplied vendor_id/user_id
+    const isVendor = String(user.role || '').toUpperCase() === 'VENDOR';
+    const ownerType: 'CUSTOMER' | 'VENDOR' = isVendor ? 'VENDOR' : 'CUSTOMER';
+    const ownerId = isVendor
+      ? (await vendorIdForUser(user.id)) || user.vendor_id || user.id
+      : user.id;
+
+    const reelId = randomUUID();
     const target = await generateSupabaseUploadUrl({
       filename,
       mimeType,
       sizeBytes: size,
+      ownerType,
+      ownerId,
+      reelId,
     });
 
     return NextResponse.json({
       success: true,
       data: {
+        reelId: target.reelId,
         uploadUrl: target.uploadUrl,
         fileUrl: target.fileUrl,
         path: target.path,

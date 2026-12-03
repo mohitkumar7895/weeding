@@ -1,22 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
+import { ensureReelsSocialTables, vendorIdForUser } from '@/lib/reelsSocial';
+import { resolveReelRows } from '@/lib/reelsFormatter';
 
 // GET: Fetch all reels owned by the authenticated vendor
 export async function GET(req: NextRequest) {
   try {
-    const user = await getSessionUser();
+    await ensureReelsSocialTables();
+    const user = await getSessionUser(req);
     if (!user || user.role !== 'VENDOR') {
       return NextResponse.json({ success: false, message: 'Vendor authorization required' }, { status: 403 });
     }
 
-    const reels = await query<any[]>(
-      `SELECT * FROM vendor_reels WHERE author_user_id = ? OR vendor_id IN (SELECT id FROM vendors WHERE user_id = ?)
-       ORDER BY created_at DESC`,
-      [user.id, user.id]
+    const vendorId = (await vendorIdForUser(user.id)) || user.vendor_id || '';
+    const rawReels = await query<any[]>(
+      `SELECT r.*
+       FROM vendor_reels r
+       WHERE r.author_user_id = ? OR (? <> '' AND r.vendor_id = ?)
+       ORDER BY r.created_at DESC`,
+      [user.id, vendorId, vendorId]
     );
 
-    return NextResponse.json({ success: true, reels });
+    const reels = await resolveReelRows(rawReels);
+    return NextResponse.json({ success: true, reels, data: reels });
   } catch (error: any) {
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });
   }

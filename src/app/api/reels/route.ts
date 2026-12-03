@@ -2,7 +2,17 @@ import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'crypto';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
-import { applyGuestCookie, ensureReelsSocialTables, insertVendorReel, reelActorId, saveReelBinary, vendorIdForUser } from '@/lib/reelsSocial';
+import {
+  applyGuestCookie,
+  enqueueReelProcessingJob,
+  ensureReelsSocialTables,
+  insertVendorReel,
+  reelActorId,
+  saveReelBinary,
+  vendorIdForUser,
+} from '@/lib/reelsSocial';
+import { resolveReelRows } from '@/lib/reelsFormatter';
+import { isValidOriginalPathForOwner, sanitizePathSegment } from '@/lib/supabaseStorage';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -25,6 +35,7 @@ async function feedRows(viewerId?: string, authorId?: string) {
   return query<any[]>(
     `SELECT
         r.id, r.vendor_id, r.author_user_id, r.author_role, r.video_url, r.thumbnail_url,
+        r.hls_url, r.video_variants_json, r.processing_status, r.original_storage_path,
         r.title, r.description, r.views_count, r.likes_count, r.comments_count, r.shares_count,
         COALESCE(r.saves_count, 0) AS saves_count,
         r.status, r.created_at,
@@ -62,9 +73,11 @@ export async function GET(req: NextRequest) {
       if (!user) {
         return NextResponse.json({ success: false, message: 'Authentication required' }, { status: 401 });
       }
-      const rows = await query<any[]>(
-        `SELECT r.id, r.video_url, r.thumbnail_url, r.title, r.likes_count, r.comments_count, r.shares_count,
-                COALESCE(v.business_name, u.name) AS author_name
+      const rawRows = await query<any[]>(
+        `SELECT r.id, r.video_url, r.thumbnail_url, r.hls_url, r.video_variants_json,
+                r.processing_status, r.original_storage_path, r.title, r.description,
+                r.likes_count, r.comments_count, r.shares_count, COALESCE(r.saves_count, 0) AS saves_count,
+                r.created_at, COALESCE(v.business_name, u.name) AS author_name
          FROM vendor_reels r
          LEFT JOIN users u ON u.id = r.author_user_id
          LEFT JOIN vendors v ON v.id = r.vendor_id
@@ -74,11 +87,13 @@ export async function GET(req: NextRequest) {
          ORDER BY r.created_at DESC LIMIT 24`,
         [user.id, user.vendor_id || user.id]
       );
+      const rows = await resolveReelRows(rawRows);
       return NextResponse.json({ success: true, data: rows, reels: rows });
     }
 
     const { actorId, setGuest } = await reelActorId(req);
-    const reels = await feedRows(actorId, authorId || undefined);
+    const rawReels = await feedRows(actorId, authorId || undefined);
+    const reels = await resolveReelRows(rawReels);
     if (!bundle) {
       return applyGuestCookie(NextResponse.json({ success: true, data: reels, reels }), setGuest);
     }
@@ -88,7 +103,8 @@ export async function GET(req: NextRequest) {
     if (user) {
       const [mineResult, posted, received, given] = await Promise.all([
         query<any[]>(
-          `SELECT r.id, r.video_url, r.thumbnail_url, r.title, r.likes_count
+          `SELECT r.id, r.video_url, r.thumbnail_url, r.hls_url, r.video_variants_json,
+                  r.processing_status, r.original_storage_path, r.title, r.likes_count
            FROM vendor_reels r
            WHERE (r.author_user_id = ? OR r.vendor_id = ?)
              AND r.video_url NOT LIKE 'data:%'
@@ -106,7 +122,7 @@ export async function GET(req: NextRequest) {
         ),
         query<any[]>(`SELECT COUNT(*) AS c FROM reel_likes WHERE user_id = ?`, [user.id]),
       ]);
-      mineRows = mineResult;
+      mineRows = await resolveReelRows(mineResult);
       stats = {
         posted: Number(posted[0]?.c || 0),
         likes_received: Number(received[0]?.c || 0),
@@ -148,17 +164,47 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const isVendor = String(user.role || '').toUpperCase() === 'VENDOR';
+    const vendorId = isVendor ? (await vendorIdForUser(user.id)) || user.vendor_id || null : null;
+    const ownerType: 'CUSTOMER' | 'VENDOR' = isVendor ? 'VENDOR' : 'CUSTOMER';
+    const ownerId = isVendor ? vendorId || user.id : user.id;
+
     const contentType = req.headers.get('content-type') || '';
-    const reelId = randomUUID();
+    let reelId: string = randomUUID();
     let videoUrl = '';
     let title = '';
     let description = '';
+    let originalStoragePath: string | null = null;
+    let originalSizeBytes: number | null = null;
 
     if (contentType.includes('application/json')) {
       const body = await req.json().catch(() => ({}));
       title = String(body.title || body.caption || '').trim();
       description = String(body.description || title).trim();
       videoUrl = String(body.videoUrl || body.video_url || '').trim();
+
+      const requestedReelId = sanitizePathSegment(String(body.reelId || body.reel_id || ''));
+      if (requestedReelId && requestedReelId.length >= 8 && requestedReelId.length <= 36) {
+        reelId = requestedReelId;
+      }
+
+      const rawPath = String(body.storagePath || body.originalPath || body.path || '').trim();
+      if (rawPath) {
+        if (!isValidOriginalPathForOwner(rawPath, ownerType, ownerId)) {
+          return NextResponse.json(
+            { success: false, message: 'Invalid storage path for authenticated owner' },
+            { status: 403 }
+          );
+        }
+        originalStoragePath = rawPath;
+      }
+
+      if (body.sizeBytes !== undefined && body.sizeBytes !== null) {
+        const parsedSize = Number(body.sizeBytes);
+        if (Number.isFinite(parsedSize) && parsedSize > 0) {
+          originalSizeBytes = Math.round(parsedSize);
+        }
+      }
 
       if (!title) {
         return NextResponse.json({ success: false, message: 'Add a caption' }, { status: 400 });
@@ -188,8 +234,37 @@ export async function POST(req: NextRequest) {
       }
 
       const buffer = Buffer.from(await file.arrayBuffer());
+      originalSizeBytes = buffer.length;
 
-      if (canWritePublicUploads()) {
+      // Try Supabase Storage original bucket path first if configured with service role
+      try {
+        const {
+          buildOriginalReelPath,
+          getSupabaseConfig,
+          uploadStorageObject,
+        } = await import('@/lib/supabaseStorage');
+        const supaCfg = getSupabaseConfig();
+        if (supaCfg.hasServiceRole && process.env.STORAGE_PROVIDER === 'supabase') {
+          const storagePath = buildOriginalReelPath({
+            ownerType,
+            ownerId,
+            reelId,
+            filename: file.name || 'reel.mp4',
+            mimeType,
+          });
+          videoUrl = await uploadStorageObject({
+            path: storagePath,
+            body: buffer,
+            contentType: mimeType,
+            cacheControlSeconds: 31536000,
+          });
+          originalStoragePath = storagePath;
+        }
+      } catch (supaErr: any) {
+        console.warn('[reels] supabase original upload fallback:', supaErr?.message);
+      }
+
+      if (!videoUrl && canWritePublicUploads()) {
         try {
           const { storageService } = await import('@/services/storageService');
           const validation = storageService.validatePortfolioMedia(buffer.length, mimeType, 'VIDEO');
@@ -222,7 +297,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const vendorId = user.role === 'VENDOR' ? (await vendorIdForUser(user.id)) || user.vendor_id || null : null;
     await insertVendorReel({
       id: reelId,
       vendorId,
@@ -231,12 +305,37 @@ export async function POST(req: NextRequest) {
       videoUrl,
       title,
       description,
+      originalStoragePath,
+      originalSizeBytes,
     });
 
-    const [reel] = await query<any[]>(
+    // Enqueue asynchronous background transcoding job (never blocks response)
+    await enqueueReelProcessingJob({
+      reelId,
+      ownerType,
+      ownerId,
+      sourceUrl: videoUrl,
+      sourceStoragePath: originalStoragePath,
+    });
+
+    if (process.env.REEL_WORKER_WEBHOOK_URL) {
+      fetch(process.env.REEL_WORKER_WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.REEL_WORKER_SECRET
+            ? { Authorization: `Bearer ${process.env.REEL_WORKER_SECRET}` }
+            : {}),
+        },
+        body: JSON.stringify({ reelId }),
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+    }
+
+    const [rawReel] = await query<any[]>(
       `SELECT r.*, COALESCE(v.business_name, u.name, ?) AS author_name,
               COALESCE(r.author_user_id, r.vendor_id) AS profile_id,
-              1 AS author_posts, 1 AS saved_by_me
+              1 AS saved_by_me
        FROM vendor_reels r
        LEFT JOIN users u ON u.id = r.author_user_id
        LEFT JOIN vendors v ON v.id = r.vendor_id
@@ -249,6 +348,7 @@ export async function POST(req: NextRequest) {
     } catch {
       /* save table may still be creating */
     }
+    const [reel] = rawReel ? await resolveReelRows([rawReel]) : [null];
     return NextResponse.json({ success: true, reel, data: reel });
   } catch (error: any) {
     console.error('[reels POST]', error);
