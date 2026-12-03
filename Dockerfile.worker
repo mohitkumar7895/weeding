@@ -1,0 +1,14 @@
+FROM node:20-alpine
+
+RUN apk add --no-cache ffmpeg
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+COPY scripts/reel-worker.js ./scripts/reel-worker.js
+COPY scripts/migrate-reels-transcoding.js ./scripts/migrate-reels-transcoding.js
+COPY scripts/verify-supabase-reels.js ./scripts/verify-supabase-reels.js
+
+CMD ["node", "scripts/reel-worker.js"]

@@ -4,7 +4,7 @@ import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
 
 let appliedGen = 0;
-const SCHEMA_GEN = 5;
+const SCHEMA_GEN = 6;
 let reelsEnsuring: Promise<void> | null = null;
 
 export async function ensureReelsSocialTables() {
@@ -76,6 +76,13 @@ async function runReelsEnsure() {
     `ALTER TABLE vendor_reels ADD COLUMN original_storage_path VARCHAR(512) NULL`,
     `ALTER TABLE vendor_reels ADD COLUMN original_size_bytes BIGINT NULL`,
     `ALTER TABLE vendor_reels ADD COLUMN processed_at DATETIME NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN rejection_reason TEXT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN duration_seconds DECIMAL(8, 2) NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN width INT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN height INT NULL`,
+    `CREATE INDEX idx_reels_feed ON vendor_reels (status, is_approved, created_at)`,
+    `CREATE INDEX idx_reels_author ON vendor_reels (author_user_id, created_at)`,
+    `CREATE INDEX idx_reels_vendor ON vendor_reels (vendor_id, created_at)`,
   ];
   for (const sql of alters) {
     try {

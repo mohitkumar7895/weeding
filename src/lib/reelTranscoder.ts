@@ -1,5 +1,6 @@
 export interface QualityPreset {
   label: '360p' | '480p' | '720p';
+  targetShortSide: number;
   width: number;
   height: number;
   videoBitrate: string;
@@ -9,9 +10,17 @@ export interface QualityPreset {
   bandwidth: number;
 }
 
+export interface VideoMetadata {
+  width: number;
+  height: number;
+  durationSeconds: number;
+  rotation: number;
+}
+
 export const REEL_QUALITY_LADDER: QualityPreset[] = [
   {
     label: '360p',
+    targetShortSide: 360,
     width: 360,
     height: 640,
     videoBitrate: '600k',
@@ -22,6 +31,7 @@ export const REEL_QUALITY_LADDER: QualityPreset[] = [
   },
   {
     label: '480p',
+    targetShortSide: 480,
     width: 480,
     height: 854,
     videoBitrate: '1100k',
@@ -32,6 +42,7 @@ export const REEL_QUALITY_LADDER: QualityPreset[] = [
   },
   {
     label: '720p',
+    targetShortSide: 720,
     width: 720,
     height: 1280,
     videoBitrate: '2200k',
@@ -41,6 +52,76 @@ export const REEL_QUALITY_LADDER: QualityPreset[] = [
     bandwidth: 2328000,
   },
 ];
+
+function makeEven(n: number): number {
+  const rounded = Math.max(2, Math.round(n));
+  return rounded % 2 === 0 ? rounded : rounded - 1;
+}
+
+export function parseFfprobeOutput(rawJson: string): VideoMetadata {
+  const parsed = JSON.parse(rawJson || '{}');
+  const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+  const videoStream = streams.find((s: any) => s && s.codec_type === 'video') || streams[0] || {};
+  const format = parsed.format || {};
+
+  let width = Number(videoStream.width || 0);
+  let height = Number(videoStream.height || 0);
+
+  let rotation = 0;
+  if (videoStream.tags && videoStream.tags.rotate !== undefined) {
+    rotation = Number(videoStream.tags.rotate) || 0;
+  } else if (Array.isArray(videoStream.side_data_list)) {
+    const rotSide = videoStream.side_data_list.find((sd: any) => sd && sd.rotation !== undefined);
+    if (rotSide) rotation = Number(rotSide.rotation) || 0;
+  }
+
+  const normalizedRot = Math.abs(rotation) % 180;
+  if (normalizedRot === 90 && width > 0 && height > 0) {
+    const tmp = width;
+    width = height;
+    height = tmp;
+  }
+
+  const durationSeconds = Number(
+    format.duration || videoStream.duration || 0
+  );
+
+  return {
+    width: Number.isFinite(width) && width > 0 ? Math.round(width) : 720,
+    height: Number.isFinite(height) && height > 0 ? Math.round(height) : 1280,
+    durationSeconds:
+      Number.isFinite(durationSeconds) && durationSeconds > 0
+        ? Math.round(durationSeconds * 100) / 100
+        : 0,
+    rotation,
+  };
+}
+
+/**
+ * Computes exact even output dimensions preserving source aspect ratio and orientation,
+ * capping target short side to avoid upscaling low-resolution inputs.
+ */
+export function computeVariantDimensions(
+  srcWidth: number,
+  srcHeight: number,
+  targetShortSide: number
+): { width: number; height: number } {
+  const safeW = Math.max(2, srcWidth || 720);
+  const safeH = Math.max(2, srcHeight || 1280);
+  const srcShort = Math.min(safeW, safeH);
+  const effectiveShort = Math.min(srcShort, targetShortSide);
+
+  if (safeW <= safeH) {
+    // Portrait or square
+    const width = makeEven(effectiveShort);
+    const height = makeEven((safeH / safeW) * width);
+    return { width, height };
+  }
+  // Landscape
+  const height = makeEven(effectiveShort);
+  const width = makeEven((safeW / safeH) * height);
+  return { width, height };
+}
 
 export function buildThumbnailArgs(inputPath: string, outputPath: string): string[] {
   return [
@@ -65,8 +146,10 @@ export function buildThumbnailArgs(inputPath: string, outputPath: string): strin
 export function buildMp4VariantArgs(
   inputPath: string,
   outputPath: string,
-  preset: QualityPreset
+  preset: QualityPreset,
+  dims?: { width: number; height: number }
 ): string[] {
+  const target = dims || { width: preset.width, height: preset.height };
   return [
     '-hide_banner',
     '-loglevel',
@@ -84,7 +167,7 @@ export function buildMp4VariantArgs(
     '-pix_fmt',
     'yuv420p',
     '-vf',
-    `scale=-2:${preset.height}`,
+    `scale=${target.width}:${target.height}`,
     '-b:v',
     preset.videoBitrate,
     '-maxrate',

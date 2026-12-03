@@ -18,13 +18,36 @@ const execFileAsync = promisify(execFile);
 
 const WORKER_ID = `worker_${os.hostname()}_${process.pid}`;
 const POLL_MS = parseInt(process.env.REEL_WORKER_POLL_MS || '4000', 10);
+const FFMPEG_TIMEOUT_MS = parseInt(process.env.REEL_FFMPEG_TIMEOUT_MS || '180000', 10);
+const ORPHAN_SWEEP_INTERVAL_MS = parseInt(process.env.REEL_ORPHAN_SWEEP_MS || String(6 * 60 * 60 * 1000), 10);
+const ORPHAN_MAX_AGE_HOURS = parseInt(process.env.REEL_ORPHAN_MAX_AGE_HOURS || '24', 10);
 const RUN_ONCE = process.argv.includes('--once');
 
 const QUALITY_LADDER = [
-  { label: '360p', width: 360, height: 640, videoBitrate: '600k', maxrate: '750k', bufsize: '1200k', audioBitrate: '96k', bandwidth: 696000 },
-  { label: '480p', width: 480, height: 854, videoBitrate: '1100k', maxrate: '1350k', bufsize: '2200k', audioBitrate: '128k', bandwidth: 1228000 },
-  { label: '720p', width: 720, height: 1280, videoBitrate: '2200k', maxrate: '2600k', bufsize: '4400k', audioBitrate: '128k', bandwidth: 2328000 },
+  { label: '360p', targetShortSide: 360, videoBitrate: '600k', maxrate: '750k', bufsize: '1200k', audioBitrate: '96k', bandwidth: 696000 },
+  { label: '480p', targetShortSide: 480, videoBitrate: '1100k', maxrate: '1350k', bufsize: '2200k', audioBitrate: '128k', bandwidth: 1228000 },
+  { label: '720p', targetShortSide: 720, videoBitrate: '2200k', maxrate: '2600k', bufsize: '4400k', audioBitrate: '128k', bandwidth: 2328000 },
 ];
+
+function makeEven(n) {
+  const rounded = Math.max(2, Math.round(n));
+  return rounded % 2 === 0 ? rounded : rounded - 1;
+}
+
+function computeVariantDimensions(srcWidth, srcHeight, targetShortSide) {
+  const safeW = Math.max(2, srcWidth || 720);
+  const safeH = Math.max(2, srcHeight || 1280);
+  const srcShort = Math.min(safeW, safeH);
+  const effectiveShort = Math.min(srcShort, targetShortSide);
+  if (safeW <= safeH) {
+    const width = makeEven(effectiveShort);
+    const height = makeEven((safeH / safeW) * width);
+    return { width, height };
+  }
+  const height = makeEven(effectiveShort);
+  const width = makeEven((safeW / safeH) * height);
+  return { width, height };
+}
 
 function getSupabaseAdmin() {
   const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim().replace(/\/$/, '');
@@ -65,8 +88,48 @@ async function cleanupStaleTempDirs() {
   }
 }
 
+async function cleanupOrphanedUploads(conn, supa) {
+  try {
+    const cutoffMs = Date.now() - ORPHAN_MAX_AGE_HOURS * 60 * 60 * 1000;
+    const toCheck = [];
+    const queue = ['reels-original'];
+    while (queue.length > 0) {
+      const prefix = queue.shift();
+      const { data, error } = await supa.client.storage.from(supa.bucket).list(prefix, { limit: 1000 });
+      if (error || !Array.isArray(data)) continue;
+      for (const item of data) {
+        const full = `${prefix}/${item.name}`;
+        if (item.id === null) {
+          queue.push(full);
+        } else {
+          const updatedAtMs = item.updated_at ? Date.parse(item.updated_at) : 0;
+          if (updatedAtMs > 0 && updatedAtMs < cutoffMs) {
+            toCheck.push(full);
+          }
+        }
+      }
+    }
+    if (!toCheck.length) return;
+
+    const orphans = [];
+    for (const storagePath of toCheck) {
+      const [rows] = await conn.query(
+        `SELECT id FROM vendor_reels WHERE original_storage_path = ? LIMIT 1`,
+        [storagePath]
+      );
+      if (!rows.length) orphans.push(storagePath);
+    }
+
+    if (orphans.length > 0) {
+      await supa.client.storage.from(supa.bucket).remove(orphans);
+      console.log(`[reel-worker] Removed ${orphans.length} orphaned original upload(s)`);
+    }
+  } catch (err) {
+    console.warn('[reel-worker] Orphan sweep skipped:', err?.message);
+  }
+}
+
 async function claimNextJob(conn) {
-  // Recover stale locks older than 15 minutes
   await conn.query(
     `UPDATE reel_processing_jobs
      SET status = 'failed', locked_by = NULL, locked_at = NULL,
@@ -121,7 +184,7 @@ async function downloadSourceVideo(job, destPath, supa) {
   }
 
   if (/^https?:\/\//i.test(srcUrl)) {
-    const res = await fetch(srcUrl);
+    const res = await fetch(srcUrl, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`Failed downloading source video: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     await fs.promises.writeFile(destPath, buf);
@@ -131,8 +194,43 @@ async function downloadSourceVideo(job, destPath, supa) {
   throw new Error('Unsupported source video location: ' + srcUrl);
 }
 
+async function probeVideoMetadata(inputPath) {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputPath],
+    { maxBuffer: 5 * 1024 * 1024, timeout: 30000 }
+  );
+  const parsed = JSON.parse(stdout || '{}');
+  const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+  const videoStream = streams.find((s) => s && s.codec_type === 'video') || streams[0] || {};
+  const format = parsed.format || {};
+
+  let width = Number(videoStream.width || 0);
+  let height = Number(videoStream.height || 0);
+  let rotation = 0;
+  if (videoStream.tags && videoStream.tags.rotate !== undefined) {
+    rotation = Number(videoStream.tags.rotate) || 0;
+  } else if (Array.isArray(videoStream.side_data_list)) {
+    const rotSide = videoStream.side_data_list.find((sd) => sd && sd.rotation !== undefined);
+    if (rotSide) rotation = Number(rotSide.rotation) || 0;
+  }
+  if (Math.abs(rotation) % 180 === 90 && width > 0 && height > 0) {
+    [width, height] = [height, width];
+  }
+
+  const durationSeconds = Number(format.duration || videoStream.duration || 0);
+  return {
+    width: Number.isFinite(width) && width > 0 ? Math.round(width) : 720,
+    height: Number.isFinite(height) && height > 0 ? Math.round(height) : 1280,
+    durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.round(durationSeconds * 100) / 100 : 0,
+  };
+}
+
 async function runFfmpeg(args) {
-  await execFileAsync('ffmpeg', args, { maxBuffer: 10 * 1024 * 1024 });
+  await execFileAsync('ffmpeg', args, {
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: FFMPEG_TIMEOUT_MS,
+  });
 }
 
 async function uploadDirectoryRecursive(supa, localDir, storagePrefix) {
@@ -180,16 +278,18 @@ async function processJob(conn, job, supa) {
   try {
     const inputPath = path.join(workDir, 'input.mp4');
     const originalBytes = await downloadSourceVideo(job, inputPath, supa);
+    const meta = await probeVideoMetadata(inputPath);
 
     const outDir = path.join(workDir, 'out');
     await fs.promises.mkdir(outDir, { recursive: true });
 
-    // 1. Thumbnail
+    // 1. Thumbnail (adaptive orientation, max width 720)
     const thumbStart = Date.now();
     const thumbPath = path.join(outDir, 'thumbnail.jpg');
+    const thumbSeek = meta.durationSeconds > 1 ? '00:00:00.500' : '00:00:00.000';
     try {
       await runFfmpeg([
-        '-hide_banner', '-loglevel', 'error', '-ss', '00:00:00.500',
+        '-hide_banner', '-loglevel', 'error', '-ss', thumbSeek,
         '-i', inputPath, '-frames:v', '1', '-vf', 'scale=720:-2', '-q:v', '3', '-y', thumbPath,
       ]);
     } catch {
@@ -200,17 +300,18 @@ async function processJob(conn, job, supa) {
     }
     const thumbnailMs = Date.now() - thumbStart;
 
-    // 2. Transcode 360p, 480p, 720p MP4s + HLS playlists
+    // 2. Transcode 360p, 480p, 720p MP4s + HLS playlists using probed dimensions
     const transcodeStart = Date.now();
     const variantSizes = {};
     const masterLines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS'];
 
     for (const preset of QUALITY_LADDER) {
+      const dims = computeVariantDimensions(meta.width, meta.height, preset.targetShortSide);
       const mp4Path = path.join(outDir, `${preset.label}.mp4`);
       await runFfmpeg([
         '-hide_banner', '-loglevel', 'error', '-i', inputPath,
         '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'main', '-level', '3.1',
-        '-pix_fmt', 'yuv420p', '-vf', `scale=-2:${preset.height}`,
+        '-pix_fmt', 'yuv420p', '-vf', `scale=${dims.width}:${dims.height}`,
         '-b:v', preset.videoBitrate, '-maxrate', preset.maxrate, '-bufsize', preset.bufsize,
         '-g', '48', '-keyint_min', '48', '-sc_threshold', '0',
         '-c:a', 'aac', '-b:a', preset.audioBitrate, '-ac', '2', '-ar', '44100',
@@ -230,7 +331,7 @@ async function processJob(conn, job, supa) {
       ]);
 
       masterLines.push(
-        `#EXT-X-STREAM-INF:BANDWIDTH=${preset.bandwidth},RESOLUTION=${preset.width}x${preset.height},NAME="${preset.label}"`
+        `#EXT-X-STREAM-INF:BANDWIDTH=${preset.bandwidth},RESOLUTION=${dims.width}x${dims.height},NAME="${preset.label}"`
       );
       masterLines.push(`${preset.label}/index.m3u8`);
     }
@@ -252,6 +353,9 @@ async function processJob(conn, job, supa) {
 
     const metrics = {
       original_size_bytes: originalBytes,
+      source_width: meta.width,
+      source_height: meta.height,
+      duration_seconds: meta.durationSeconds,
       variant_sizes: variantSizes,
       thumbnail_ms: thumbnailMs,
       transcode_ms: transcodeMs,
@@ -263,9 +367,19 @@ async function processJob(conn, job, supa) {
        SET hls_url = ?, thumbnail_url = ?, video_variants_json = ?,
            processing_status = 'ready', processing_error = NULL,
            original_size_bytes = COALESCE(original_size_bytes, ?),
+           duration_seconds = ?, width = ?, height = ?,
            processed_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [hlsUrl, thumbnailUrl, JSON.stringify(variants), originalBytes, job.reel_id]
+      [
+        hlsUrl,
+        thumbnailUrl,
+        JSON.stringify(variants),
+        originalBytes,
+        meta.durationSeconds,
+        meta.width,
+        meta.height,
+        job.reel_id,
+      ]
     );
 
     await conn.query(
@@ -275,7 +389,7 @@ async function processJob(conn, job, supa) {
       [JSON.stringify(metrics), job.id]
     );
 
-    console.log(`[reel-worker] Ready ${job.reel_id} in ${metrics.total_ms}ms`);
+    console.log(`[reel-worker] Ready ${job.reel_id} (${meta.width}x${meta.height}, ${meta.durationSeconds}s) in ${metrics.total_ms}ms`);
   } catch (err) {
     const errMsg = String(err?.message || err || 'Transcode failed').slice(0, 1000);
     const retryExhausted = job.attempts >= Number(job.max_attempts || 3);
@@ -309,8 +423,14 @@ async function main() {
   const conn = await createDbConnection();
 
   console.log(`[reel-worker] Started (${WORKER_ID})`);
+  let lastOrphanSweep = 0;
+
   try {
     do {
+      if (Date.now() - lastOrphanSweep > ORPHAN_SWEEP_INTERVAL_MS) {
+        await cleanupOrphanedUploads(conn, supa);
+        lastOrphanSweep = Date.now();
+      }
       const job = await claimNextJob(conn);
       if (job) {
         await processJob(conn, job, supa);

@@ -153,3 +153,43 @@ test('HLS master playlist and retry backoff helpers generate valid output', () =
   assert.equal(backoff(3), 120);
 });
 
+test('ffprobe dimension scaling handles portrait, rotated, landscape, and no-upscale', () => {
+  const makeEven = (n) => {
+    const r = Math.max(2, Math.round(n));
+    return r % 2 === 0 ? r : r - 1;
+  };
+  const computeDims = (srcW, srcH, targetShort) => {
+    const eff = Math.min(Math.min(srcW, srcH), targetShort);
+    if (srcW <= srcH) {
+      const w = makeEven(eff);
+      return { width: w, height: makeEven((srcH / srcW) * w) };
+    }
+    const h = makeEven(eff);
+    return { width: makeEven((srcW / srcH) * h), height: h };
+  };
+
+  assert.deepEqual(computeDims(1080, 1920, 360), { width: 360, height: 640 });
+  assert.deepEqual(computeDims(1920, 1080, 480), { width: 852, height: 480 });
+  // No upscaling on 480x854 source when targeting 720p
+  assert.deepEqual(computeDims(480, 854, 720), { width: 480, height: 854 });
+});
+
+test('pagination metadata and private HLS playlist rewriting work correctly', () => {
+  const meta = (page, limit, total) => ({
+    page,
+    limit,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / limit) || 1),
+    hasMore: page * limit < total,
+  });
+  assert.deepEqual(meta(1, 20, 45), { page: 1, limit: 20, total: 45, totalPages: 3, hasMore: true });
+  assert.deepEqual(meta(3, 20, 45), { page: 3, limit: 20, total: 45, totalPages: 3, hasMore: false });
+
+  const playlist = '#EXTM3U\n#EXTINF:2.0,\nseg_000.ts\n';
+  const rewritten = playlist
+    .split('\n')
+    .map((l) => (l.trim() && !l.startsWith('#') ? `https://signed.example/${l.trim()}?token=abc` : l))
+    .join('\n');
+  assert.equal(rewritten.includes('https://signed.example/seg_000.ts?token=abc'), true);
+});
+

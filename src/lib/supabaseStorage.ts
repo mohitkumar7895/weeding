@@ -291,3 +291,18 @@ export async function deleteProcessedReelFolder(reelId: string): Promise<void> {
     console.warn('[supabaseStorage] deleteProcessedReelFolder warning:', err?.message);
   }
 }
+
+export async function downloadStorageText(storagePath: string): Promise<string | null> {
+  const config = getSupabaseConfig();
+  if (!config.hasServiceRole || !storagePath) return null;
+  try {
+    const client = getSupabaseStorageClient();
+    const { data, error } = await client.storage
+      .from(config.bucket)
+      .download(storagePath.replace(/^\/+/, ''));
+    if (error || !data) return null;
+    return await data.text();
+  } catch {
+    return null;
+  }
+}

@@ -11,11 +11,11 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await ensureReelsSocialTables();
     const user = await getSessionUser(req);
     if (!user) {
       return NextResponse.json({ success: false, message: 'Authentication required' }, { status: 401 });
     }
+    await ensureReelsSocialTables();
 
     const { id } = await params;
     const rows = await query<any[]>(

@@ -19,6 +19,10 @@ async function migrate() {
     `ALTER TABLE vendor_reels ADD COLUMN original_storage_path VARCHAR(512) NULL`,
     `ALTER TABLE vendor_reels ADD COLUMN original_size_bytes BIGINT NULL`,
     `ALTER TABLE vendor_reels ADD COLUMN processed_at DATETIME NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN rejection_reason TEXT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN duration_seconds DECIMAL(8, 2) NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN width INT NULL`,
+    `ALTER TABLE vendor_reels ADD COLUMN height INT NULL`,
   ];
 
   for (const sql of alters) {
@@ -28,6 +32,25 @@ async function migrate() {
     } catch (err) {
       if (err && err.code === 'ER_DUP_FIELDNAME') {
         console.log('Already exists:', sql);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const indexes = [
+    `CREATE INDEX idx_reels_feed ON vendor_reels (status, is_approved, created_at)`,
+    `CREATE INDEX idx_reels_author ON vendor_reels (author_user_id, created_at)`,
+    `CREATE INDEX idx_reels_vendor ON vendor_reels (vendor_id, created_at)`,
+  ];
+
+  for (const sql of indexes) {
+    try {
+      await conn.query(sql);
+      console.log('Applied index:', sql);
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_KEYNAME') {
+        console.log('Index already exists:', sql);
       } else {
         throw err;
       }
