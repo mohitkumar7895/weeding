@@ -193,3 +193,46 @@ test('pagination metadata and private HLS playlist rewriting work correctly', ()
   assert.equal(rewritten.includes('https://signed.example/seg_000.ts?token=abc'), true);
 });
 
+test('reel processing status normalization supports full 5-state lifecycle', () => {
+  const valid = new Set(['uploaded', 'queued', 'processing', 'ready', 'failed']);
+  const normalize = (value, hasHls = false) => {
+    const raw = String(value || '').trim().toLowerCase();
+    if (valid.has(raw)) return raw;
+    return hasHls ? 'ready' : 'uploaded';
+  };
+  assert.equal(normalize('uploaded'), 'uploaded');
+  assert.equal(normalize('queued'), 'queued');
+  assert.equal(normalize('processing'), 'processing');
+  assert.equal(normalize('ready'), 'ready');
+  assert.equal(normalize('failed'), 'failed');
+  assert.equal(normalize('', true), 'ready');
+  assert.equal(normalize('unknown', false), 'uploaded');
+});
+
+test('signed URL TTL cache reuses valid entries and expires stale entries', () => {
+  const cache = new Map();
+  let now = 1000000;
+  const ttlMs = 30 * 60 * 1000;
+  const getOrSign = (pathKey, signFn) => {
+    const hit = cache.get(pathKey);
+    if (hit && hit.expiresAt > now) return hit.url;
+    const url = signFn(pathKey);
+    cache.set(pathKey, { url, expiresAt: now + ttlMs });
+    return url;
+  };
+
+  let calls = 0;
+  const sign = (p) => {
+    calls += 1;
+    return `https://cdn.example/${p}?v=${calls}`;
+  };
+
+  assert.equal(getOrSign('reels/a.mp4', sign), 'https://cdn.example/reels/a.mp4?v=1');
+  assert.equal(getOrSign('reels/a.mp4', sign), 'https://cdn.example/reels/a.mp4?v=1');
+  assert.equal(calls, 1);
+
+  now += ttlMs + 1;
+  assert.equal(getOrSign('reels/a.mp4', sign), 'https://cdn.example/reels/a.mp4?v=2');
+  assert.equal(calls, 2);
+});
+

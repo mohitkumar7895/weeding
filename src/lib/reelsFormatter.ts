@@ -1,6 +1,6 @@
 import { buildProcessedReelPrefix, createSignedReadUrl, getSupabaseConfig } from './supabaseStorage';
 
-export type ReelProcessingStatus = 'uploaded' | 'processing' | 'ready' | 'failed';
+export type ReelProcessingStatus = 'uploaded' | 'queued' | 'processing' | 'ready' | 'failed';
 
 export interface VideoVariants {
   '360p'?: string | null;
@@ -14,6 +14,26 @@ export interface PaginationMeta {
   total: number;
   totalPages: number;
   hasMore: boolean;
+}
+
+const SIGNED_URL_CACHE = new Map<string, { url: string; expiresAt: number }>();
+const SIGNED_URL_TTL_SECONDS = 3600;
+const SIGNED_URL_CACHE_MS = 30 * 60 * 1000; // 30 minutes safe cache (< 1h expiry)
+
+async function getCachedSignedReadUrl(storagePath: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = SIGNED_URL_CACHE.get(storagePath);
+  if (cached && cached.expiresAt > now) {
+    return cached.url;
+  }
+  const signed = await createSignedReadUrl(storagePath, SIGNED_URL_TTL_SECONDS);
+  if (signed) {
+    if (SIGNED_URL_CACHE.size > 1000) {
+      SIGNED_URL_CACHE.clear();
+    }
+    SIGNED_URL_CACHE.set(storagePath, { url: signed, expiresAt: now + SIGNED_URL_CACHE_MS });
+  }
+  return signed;
 }
 
 export function parsePaginationParams(url: string, defaultLimit = 20, maxLimit = 50) {
@@ -66,7 +86,13 @@ export function normalizeProcessingStatus(
   hlsUrl?: string | null
 ): ReelProcessingStatus {
   const normalized = String(status || '').trim().toLowerCase();
-  if (normalized === 'uploaded' || normalized === 'processing' || normalized === 'ready' || normalized === 'failed') {
+  if (
+    normalized === 'uploaded' ||
+    normalized === 'queued' ||
+    normalized === 'processing' ||
+    normalized === 'ready' ||
+    normalized === 'failed'
+  ) {
     return normalized;
   }
   if (hlsUrl && String(hlsUrl).trim()) {
@@ -107,9 +133,14 @@ export async function resolveReelRows<T extends Record<string, any>>(rows: T[]) 
 
   return Promise.all(
     formatted.map(async (item: any) => {
+      const tasks: Promise<void>[] = [];
+
       if (item.original_storage_path) {
-        const signedOrig = await createSignedReadUrl(item.original_storage_path, 3600);
-        if (signedOrig) item.video_url = signedOrig;
+        tasks.push(
+          getCachedSignedReadUrl(item.original_storage_path).then((signedOrig) => {
+            if (signedOrig) item.video_url = signedOrig;
+          })
+        );
       }
 
       if (item.processing_status === 'ready' && item.id) {
@@ -118,20 +149,28 @@ export async function resolveReelRows<T extends Record<string, any>>(rows: T[]) 
           item.hls_url = `/api/reels/${encodeURIComponent(item.id)}/hls/master.m3u8`;
         }
         if (item.thumbnail_url) {
-          const signedThumb = await createSignedReadUrl(`${prefix}/thumbnail.jpg`, 3600);
-          if (signedThumb) item.thumbnail_url = signedThumb;
+          tasks.push(
+            getCachedSignedReadUrl(`${prefix}/thumbnail.jpg`).then((signedThumb) => {
+              if (signedThumb) item.thumbnail_url = signedThumb;
+            })
+          );
         }
         if (item.video_variants) {
-          const signedVariants: VideoVariants = {};
+          const signedVariants: VideoVariants = { ...item.video_variants };
           for (const tier of ['360p', '480p', '720p'] as const) {
             if (item.video_variants[tier]) {
-              const signedVar = await createSignedReadUrl(`${prefix}/${tier}.mp4`, 3600);
-              signedVariants[tier] = signedVar || item.video_variants[tier];
+              tasks.push(
+                getCachedSignedReadUrl(`${prefix}/${tier}.mp4`).then((signedVar) => {
+                  if (signedVar) signedVariants[tier] = signedVar;
+                })
+              );
             }
           }
           item.video_variants = signedVariants;
         }
       }
+
+      await Promise.all(tasks);
       return item;
     })
   );

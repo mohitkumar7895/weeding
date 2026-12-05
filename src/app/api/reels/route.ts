@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
-import { applyGuestCookie, ensureReelsSocialTables, reelActorId } from '@/lib/reelsSocial';
+import { applyGuestCookie, reelActorId, withReelsSchema } from '@/lib/reelsSocial';
 import { buildPaginationMeta, parsePaginationParams, resolveReelRows } from '@/lib/reelsFormatter';
 import { handleCreateReel } from '@/lib/reelsService';
 
@@ -9,15 +9,23 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-async function feedRows(viewerId: string | undefined, authorId: string | undefined, limit: number, offset: number) {
-  const extraJoin = viewerId
-    ? `LEFT JOIN reel_likes rl ON rl.reel_id = r.id AND rl.user_id = ?
-       LEFT JOIN reel_saves rs ON rs.reel_id = r.id AND rs.user_id = ?`
-    : '';
-  const extraSelect = viewerId
-    ? `, (rl.user_id IS NOT NULL) AS liked_by_me, (rs.user_id IS NOT NULL) AS saved_by_me`
-    : `, 0 AS liked_by_me, 0 AS saved_by_me`;
-  const params: any[] = viewerId ? [viewerId, viewerId] : [];
+async function feedRows(
+  viewerId: string | undefined,
+  includeUserJoins: boolean,
+  authorId: string | undefined,
+  limit: number,
+  offset: number
+) {
+  const extraJoin =
+    includeUserJoins && viewerId
+      ? `LEFT JOIN reel_likes rl ON rl.reel_id = r.id AND rl.user_id = ?
+         LEFT JOIN reel_saves rs ON rs.reel_id = r.id AND rs.user_id = ?`
+      : '';
+  const extraSelect =
+    includeUserJoins && viewerId
+      ? `, (rl.user_id IS NOT NULL) AS liked_by_me, (rs.user_id IS NOT NULL) AS saved_by_me`
+      : `, 0 AS liked_by_me, 0 AS saved_by_me`;
+  const params: any[] = includeUserJoins && viewerId ? [viewerId, viewerId] : [];
   let authorWhere = '';
   if (authorId) {
     authorWhere = ` AND (r.author_user_id = ? OR r.vendor_id = ?)`;
@@ -33,40 +41,42 @@ async function feedRows(viewerId: string | undefined, authorId: string | undefin
        ${authorWhere}
   `;
 
-  const [rows, countRows] = await Promise.all([
-    query<any[]>(
-      `SELECT
-          r.id, r.vendor_id, r.author_user_id, r.author_role, r.video_url, r.thumbnail_url,
-          r.hls_url, r.video_variants_json, r.processing_status, r.original_storage_path,
-          r.duration_seconds, r.width, r.height,
-          r.title, r.description, r.views_count, r.likes_count, r.comments_count, r.shares_count,
-          COALESCE(r.saves_count, 0) AS saves_count,
-          r.status, r.created_at,
-          COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
-          COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
-          COALESCE(r.author_user_id, r.vendor_id) AS profile_id
-          ${extraSelect}
-       FROM vendor_reels r
-       LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)
-       LEFT JOIN vendors v ON v.id = r.vendor_id
-       ${extraJoin}
-       ${whereSql}
-       ORDER BY r.created_at DESC
-       LIMIT ? OFFSET ?`,
-      [...params, limit, offset]
-    ),
-    query<any[]>(
+  const rows = await query<any[]>(
+    `SELECT
+        r.id, r.vendor_id, r.author_user_id, r.author_role, r.video_url, r.thumbnail_url,
+        r.hls_url, r.video_variants_json, r.processing_status, r.original_storage_path,
+        r.duration_seconds, r.width, r.height, r.processed_at,
+        r.title, r.description, r.views_count, r.likes_count, r.comments_count, r.shares_count,
+        COALESCE(r.saves_count, 0) AS saves_count,
+        r.status, r.created_at,
+        COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
+        COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
+        COALESCE(r.author_user_id, r.vendor_id) AS profile_id
+        ${extraSelect}
+     FROM vendor_reels r
+     LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)
+     LEFT JOIN vendors v ON v.id = r.vendor_id
+     ${extraJoin}
+     ${whereSql}
+     ORDER BY r.created_at DESC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  let total = rows.length;
+  if (offset > 0 || rows.length === limit) {
+    const countRows = await query<any[]>(
       `SELECT COUNT(*) AS total FROM vendor_reels r ${whereSql}`,
       authorId ? [authorId, authorId] : []
-    ),
-  ]);
+    );
+    total = Number(countRows[0]?.total || rows.length);
+  }
 
-  return { rows, total: Number(countRows[0]?.total || 0) };
+  return { rows, total };
 }
 
 export async function GET(req: NextRequest) {
   try {
-    await ensureReelsSocialTables();
     const user = await getSessionUser(req);
     const { page, limit, offset, searchParams } = parsePaginationParams(req.url, 20, 50);
     const mine = searchParams.get('mine') === '1';
@@ -85,10 +95,10 @@ export async function GET(req: NextRequest) {
           AND r.video_url NOT LIKE 'data:%'
           AND CHAR_LENGTH(r.video_url) < 2048
       `;
-      const [rawRows, countRows] = await Promise.all([
-        query<any[]>(
+      const { rawRows, total } = await withReelsSchema(async () => {
+        const list = await query<any[]>(
           `SELECT r.id, r.video_url, r.thumbnail_url, r.hls_url, r.video_variants_json,
-                  r.processing_status, r.original_storage_path, r.duration_seconds, r.width, r.height,
+                  r.processing_status, r.original_storage_path, r.duration_seconds, r.width, r.height, r.processed_at,
                   r.title, r.description, r.likes_count, r.comments_count, r.shares_count,
                   COALESCE(r.saves_count, 0) AS saves_count, r.created_at,
                   COALESCE(v.business_name, u.name) AS author_name
@@ -99,16 +109,26 @@ export async function GET(req: NextRequest) {
            ORDER BY r.created_at DESC
            LIMIT ? OFFSET ?`,
           [user.id, vendorScope, limit, offset]
-        ),
-        query<any[]>(`SELECT COUNT(*) AS total FROM vendor_reels r ${whereMine}`, [user.id, vendorScope]),
-      ]);
+        );
+        let cnt = list.length;
+        if (offset > 0 || list.length === limit) {
+          const countRows = await query<any[]>(
+            `SELECT COUNT(*) AS total FROM vendor_reels r ${whereMine}`,
+            [user.id, vendorScope]
+          );
+          cnt = Number(countRows[0]?.total || list.length);
+        }
+        return { rawRows: list, total: cnt };
+      });
       const rows = await resolveReelRows(rawRows);
-      const pagination = buildPaginationMeta(page, limit, Number(countRows[0]?.total || 0));
+      const pagination = buildPaginationMeta(page, limit, total);
       return NextResponse.json({ success: true, data: rows, reels: rows, pagination });
     }
 
-    const { actorId, setGuest } = await reelActorId(req);
-    const { rows: rawReels, total } = await feedRows(actorId, authorId || undefined, limit, offset);
+    const { actorId, setGuest, isNewGuest } = await reelActorId(req, user?.id ?? null);
+    const { rows: rawReels, total } = await withReelsSchema(() =>
+      feedRows(actorId, !isNewGuest, authorId || undefined, limit, offset)
+    );
     const reels = await resolveReelRows(rawReels);
     const pagination = buildPaginationMeta(page, limit, total);
 
@@ -119,28 +139,30 @@ export async function GET(req: NextRequest) {
     let mineRows: any[] = [];
     let stats = { posted: 0, likes_received: 0, likes_given: 0 };
     if (user) {
-      const [mineResult, posted, received, given] = await Promise.all([
-        query<any[]>(
-          `SELECT r.id, r.video_url, r.thumbnail_url, r.hls_url, r.video_variants_json,
-                  r.processing_status, r.original_storage_path, r.duration_seconds, r.width, r.height,
-                  r.title, r.likes_count
-           FROM vendor_reels r
-           WHERE (r.author_user_id = ? OR r.vendor_id = ?)
-             AND r.video_url NOT LIKE 'data:%'
-             AND CHAR_LENGTH(r.video_url) < 2048
-           ORDER BY r.created_at DESC LIMIT 12`,
-          [user.id, user.vendor_id || user.id]
-        ),
-        query<any[]>(
-          `SELECT COUNT(*) AS c FROM vendor_reels WHERE author_user_id = ? OR vendor_id = ?`,
-          [user.id, user.vendor_id || user.id]
-        ),
-        query<any[]>(
-          `SELECT COALESCE(SUM(likes_count), 0) AS c FROM vendor_reels WHERE author_user_id = ? OR vendor_id = ?`,
-          [user.id, user.vendor_id || user.id]
-        ),
-        query<any[]>(`SELECT COUNT(*) AS c FROM reel_likes WHERE user_id = ?`, [user.id]),
-      ]);
+      const [mineResult, posted, received, given] = await withReelsSchema(() =>
+        Promise.all([
+          query<any[]>(
+            `SELECT r.id, r.video_url, r.thumbnail_url, r.hls_url, r.video_variants_json,
+                    r.processing_status, r.original_storage_path, r.duration_seconds, r.width, r.height, r.processed_at,
+                    r.title, r.likes_count
+             FROM vendor_reels r
+             WHERE (r.author_user_id = ? OR r.vendor_id = ?)
+               AND r.video_url NOT LIKE 'data:%'
+               AND CHAR_LENGTH(r.video_url) < 2048
+             ORDER BY r.created_at DESC LIMIT 12`,
+            [user.id, user.vendor_id || user.id]
+          ),
+          query<any[]>(
+            `SELECT COUNT(*) AS c FROM vendor_reels WHERE author_user_id = ? OR vendor_id = ?`,
+            [user.id, user.vendor_id || user.id]
+          ),
+          query<any[]>(
+            `SELECT COALESCE(SUM(likes_count), 0) AS c FROM vendor_reels WHERE author_user_id = ? OR vendor_id = ?`,
+            [user.id, user.vendor_id || user.id]
+          ),
+          query<any[]>(`SELECT COUNT(*) AS c FROM reel_likes WHERE user_id = ?`, [user.id]),
+        ])
+      );
       mineRows = await resolveReelRows(mineResult);
       stats = {
         posted: Number(posted[0]?.c || 0),

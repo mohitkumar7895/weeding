@@ -163,7 +163,7 @@ async function claimNextJob(conn) {
   return { ...job, attempts: Number(job.attempts || 0) + 1 };
 }
 
-async function downloadSourceVideo(job, destPath, supa) {
+async function downloadSourceVideo(conn, job, destPath, supa) {
   if (job.source_storage_path) {
     const { data, error } = await supa.client.storage
       .from(supa.bucket)
@@ -176,6 +176,19 @@ async function downloadSourceVideo(job, destPath, supa) {
   }
 
   const srcUrl = String(job.source_url || '');
+  const apiFileMatch = srcUrl.match(/^\/api\/reels\/([a-f0-9-]+)\/file(?:\?.*)?$/i);
+  if (apiFileMatch) {
+    const [rows] = await conn.query(
+      'SELECT data FROM reel_files WHERE reel_id = ? LIMIT 1',
+      [apiFileMatch[1]]
+    );
+    const data = Array.isArray(rows) && rows[0] ? rows[0].data : null;
+    if (data && Buffer.isBuffer(data) && data.length > 0) {
+      await fs.promises.writeFile(destPath, data);
+      return data.length;
+    }
+  }
+
   if (srcUrl.startsWith('/uploads/')) {
     const localFile = path.join(process.cwd(), 'public', srcUrl.replace(/^\/+/, ''));
     const buf = await fs.promises.readFile(localFile);
@@ -185,6 +198,15 @@ async function downloadSourceVideo(job, destPath, supa) {
 
   if (/^https?:\/\//i.test(srcUrl)) {
     const res = await fetch(srcUrl, { signal: AbortSignal.timeout(60000) });
+    if (!res.ok) throw new Error(`Failed downloading source video: HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    await fs.promises.writeFile(destPath, buf);
+    return buf.length;
+  }
+
+  const appUrl = String(process.env.PUBLIC_APP_URL || '').replace(/\/+$/, '');
+  if (appUrl && srcUrl.startsWith('/')) {
+    const res = await fetch(`${appUrl}${srcUrl}`, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`Failed downloading source video: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     await fs.promises.writeFile(destPath, buf);
@@ -277,7 +299,7 @@ async function processJob(conn, job, supa) {
   const startedAt = Date.now();
   try {
     const inputPath = path.join(workDir, 'input.mp4');
-    const originalBytes = await downloadSourceVideo(job, inputPath, supa);
+    const originalBytes = await downloadSourceVideo(conn, job, inputPath, supa);
     const meta = await probeVideoMetadata(inputPath);
 
     const outDir = path.join(workDir, 'out');

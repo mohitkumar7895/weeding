@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
-import { ensureReelsSocialTables, vendorIdForUser } from '@/lib/reelsSocial';
+import { ensureReelsSocialTables, vendorIdForUser, withReelsSchema } from '@/lib/reelsSocial';
 import { resolveReelRows } from '@/lib/reelsFormatter';
 import { storageService } from '@/services/storageService';
 import { deleteProcessedReelFolder, deleteStorageObjects } from '@/lib/supabaseStorage';
@@ -14,17 +14,18 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await ensureReelsSocialTables();
     const { id } = await params;
-    const rows = await query<any[]>(
-      `SELECT r.*, COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
-              COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
-              COALESCE(r.author_user_id, r.vendor_id) AS profile_id
-       FROM vendor_reels r
-       LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)
-       LEFT JOIN vendors v ON v.id = r.vendor_id
-       WHERE r.id = ? LIMIT 1`,
-      [id]
+    const rows = await withReelsSchema(() =>
+      query<any[]>(
+        `SELECT r.*, COALESCE(v.business_name, u.name, 'WedWithMe') AS author_name,
+                COALESCE(r.author_role, u.role, 'CUSTOMER') AS poster_role,
+                COALESCE(r.author_user_id, r.vendor_id) AS profile_id
+         FROM vendor_reels r
+         LEFT JOIN users u ON u.id = COALESCE(r.author_user_id, r.vendor_id)
+         LEFT JOIN vendors v ON v.id = r.vendor_id
+         WHERE r.id = ? LIMIT 1`,
+        [id]
+      )
     );
     if (!rows.length) {
       return NextResponse.json({ success: false, message: 'Reel not found' }, { status: 404 });

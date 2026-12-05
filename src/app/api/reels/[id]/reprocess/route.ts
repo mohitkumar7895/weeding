@@ -65,7 +65,12 @@ export async function POST(
       });
     }
 
-    return NextResponse.json({ success: true, processing_status: 'uploaded' });
+    await query(
+      `UPDATE vendor_reels SET processing_status = 'queued', processing_error = NULL WHERE id = ?`,
+      [id]
+    );
+
+    return NextResponse.json({ success: true, processing_status: 'queued' });
   } catch (error: any) {
     return NextResponse.json({ success: false, message: error.message || 'Could not reprocess reel' }, { status: 500 });
   }

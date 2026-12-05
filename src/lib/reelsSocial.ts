@@ -7,6 +7,25 @@ let appliedGen = 0;
 const SCHEMA_GEN = 6;
 let reelsEnsuring: Promise<void> | null = null;
 
+export async function withReelsSchema<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    const code = err?.code || '';
+    const errno = Number(err?.errno || 0);
+    if (
+      code === 'ER_NO_SUCH_TABLE' ||
+      code === 'ER_BAD_FIELD_ERROR' ||
+      errno === 1146 ||
+      errno === 1054
+    ) {
+      await ensureReelsSocialTables();
+      return await fn();
+    }
+    throw err;
+  }
+}
+
 export async function ensureReelsSocialTables() {
   if (appliedGen === SCHEMA_GEN) return;
   if (reelsEnsuring) return reelsEnsuring;
@@ -17,6 +36,19 @@ export async function ensureReelsSocialTables() {
 }
 
 async function runReelsEnsure() {
+  // Fast single-RTT guard: if migrated columns & jobs table already exist, skip 25+ sequential DDL queries
+  try {
+    await Promise.all([
+      query(`SELECT duration_seconds, width, height, rejection_reason FROM vendor_reels LIMIT 1`),
+      query(`SELECT 1 FROM reel_processing_jobs LIMIT 1`),
+      query(`SELECT 1 FROM reel_files LIMIT 1`),
+      query(`SELECT 1 FROM reel_saves LIMIT 1`),
+    ]);
+    appliedGen = SCHEMA_GEN;
+    return;
+  } catch {
+    /* fall through to idempotent DDL creation */
+  }
   await query(`
     CREATE TABLE IF NOT EXISTS vendor_reels (
       id VARCHAR(36) PRIMARY KEY,
@@ -261,15 +293,21 @@ export async function vendorIdForUser(userId: string): Promise<string | null> {
   return rows[0]?.id || null;
 }
 
-export async function reelActorId(req: NextRequest): Promise<{ actorId: string; setGuest?: string }> {
-  const user = await getSessionUser(req);
-  if (user?.id) return { actorId: String(user.id) };
+export async function reelActorId(
+  req: NextRequest,
+  knownUserId?: string | null
+): Promise<{ actorId: string; setGuest?: string; isNewGuest: boolean }> {
+  if (knownUserId) return { actorId: String(knownUserId), isNewGuest: false };
+  if (knownUserId === undefined) {
+    const user = await getSessionUser(req);
+    if (user?.id) return { actorId: String(user.id), isNewGuest: false };
+  }
   const headerId = (req.headers.get('x-wwm-guest-id') || '').trim();
   const cookieId = (req.cookies.get('wwm_guest_id')?.value || '').trim();
   const existing = headerId || cookieId;
-  if (existing.length >= 8) return { actorId: existing.slice(0, 64) };
+  if (existing.length >= 8) return { actorId: existing.slice(0, 64), isNewGuest: false };
   const id = randomUUID();
-  return { actorId: id, setGuest: id };
+  return { actorId: id, setGuest: id, isNewGuest: true };
 }
 
 export function applyGuestCookie(res: NextResponse, setGuest?: string) {

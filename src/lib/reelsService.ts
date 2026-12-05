@@ -253,13 +253,20 @@ export async function handleCreateReel(
       originalSizeBytes,
     });
 
-    await enqueueReelProcessingJob({
+    const enq = await enqueueReelProcessingJob({
       reelId,
       ownerType,
       ownerId,
       sourceUrl: videoUrl,
       sourceStoragePath: originalStoragePath,
     });
+
+    if (enq.enqueued) {
+      await query(
+        `UPDATE vendor_reels SET processing_status = 'queued' WHERE id = ? AND processing_status = 'uploaded'`,
+        [reelId]
+      ).catch(() => {});
+    }
 
     if (process.env.REEL_WORKER_WEBHOOK_URL) {
       fetch(process.env.REEL_WORKER_WEBHOOK_URL, {

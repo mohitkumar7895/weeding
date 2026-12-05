@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth';
-import { ensureReelsSocialTables, vendorIdForUser } from '@/lib/reelsSocial';
+import { vendorIdForUser, withReelsSchema } from '@/lib/reelsSocial';
 import { buildPaginationMeta, parsePaginationParams, resolveReelRows } from '@/lib/reelsFormatter';
 import { handleCreateReel } from '@/lib/reelsService';
 
@@ -18,8 +18,6 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, message: 'Vendor authorization required' }, { status: 403 });
     }
 
-    await ensureReelsSocialTables();
-    const vendorId = (await vendorIdForUser(user.id)) || user.vendor_id || '';
     const { page, limit, offset } = parsePaginationParams(req.url, 20, 50);
 
     const whereClause = `
@@ -31,8 +29,9 @@ export async function GET(req: NextRequest) {
         AND CHAR_LENGTH(r.video_url) < 2048
     `;
 
-    const [rawReels, countRows] = await Promise.all([
-      query<any[]>(
+    const { rawReels, total } = await withReelsSchema(async () => {
+      const vendorId = (await vendorIdForUser(user.id)) || user.vendor_id || '';
+      const rows = await query<any[]>(
         `SELECT r.*,
                 COALESCE(v.business_name, u.name, 'Vendor') AS author_name,
                 v.business_name,
@@ -47,15 +46,20 @@ export async function GET(req: NextRequest) {
          ORDER BY r.created_at DESC
          LIMIT ? OFFSET ?`,
         [user.id, vendorId, vendorId, limit, offset]
-      ),
-      query<any[]>(
-        `SELECT COUNT(*) AS total FROM vendor_reels r ${whereClause}`,
-        [user.id, vendorId, vendorId]
-      ),
-    ]);
+      );
+      let cnt = rows.length;
+      if (offset > 0 || rows.length === limit) {
+        const countRows = await query<any[]>(
+          `SELECT COUNT(*) AS total FROM vendor_reels r ${whereClause}`,
+          [user.id, vendorId, vendorId]
+        );
+        cnt = Number(countRows[0]?.total || rows.length);
+      }
+      return { rawReels: rows, total: cnt };
+    });
 
     const reels = await resolveReelRows(rawReels);
-    const pagination = buildPaginationMeta(page, limit, Number(countRows[0]?.total || 0));
+    const pagination = buildPaginationMeta(page, limit, total);
     return NextResponse.json({ success: true, reels, data: reels, pagination });
   } catch (error: any) {
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });

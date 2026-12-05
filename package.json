@@ -10,7 +10,8 @@
     "openapi": "node scripts/generate-openapi.js",
     "test": "node --test scripts/website-unit-tests.js",
     "migrate:reels": "node scripts/migrate-reels-transcoding.js",
-    "worker:reels": "node scripts/reel-worker.js"
+    "worker:reels": "node scripts/reel-worker.js",
+    "backfill:reels": "node scripts/backfill-reel-jobs.js"
   },
   "dependencies": {
     "@prisma/client": "^7.10.0",
