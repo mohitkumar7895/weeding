@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'crypto';
 import { getSessionUser } from '@/lib/auth';
-import { generateSupabaseUploadUrl, getSupabaseConfig } from '@/lib/supabaseStorage';
+import {
+  generateSupabaseUploadUrl,
+  getSupabaseConfig,
+  SupabaseStorageError,
+} from '@/lib/supabaseStorage';
 import { vendorIdForUser } from '@/lib/reelsSocial';
-import { MAX_PORTFOLIO_VIDEO_SIZE } from '@/services/storageService';
+import { ALLOWED_PORTFOLIO_VIDEO_MIMES, MAX_PORTFOLIO_VIDEO_SIZE } from '@/services/storageService';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,7 +35,9 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json().catch(() => ({}));
-    const { filename, mimeType, sizeBytes } = body;
+    const filename = body.filename || body.fileName || body.file_name;
+    const mimeType = body.mimeType || body.mime_type;
+    const sizeBytes = body.sizeBytes ?? body.size_bytes;
 
     if (!filename || typeof filename !== 'string') {
       return NextResponse.json({ success: false, message: 'Filename is required' }, { status: 400 });
@@ -40,6 +46,18 @@ export async function POST(req: NextRequest) {
     if (!mimeType || typeof mimeType !== 'string') {
       return NextResponse.json(
         { success: false, message: 'Video mimeType is required (e.g. video/mp4)' },
+        { status: 400 }
+      );
+    }
+
+    const normalizedMime = mimeType.toLowerCase().trim();
+    if (!ALLOWED_PORTFOLIO_VIDEO_MIMES.includes(normalizedMime)) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'UNSUPPORTED_MIME',
+          message: `Unsupported video format "${mimeType}". Allowed formats: MP4, WebM, MOV, QuickTime.`,
+        },
         { status: 400 }
       );
     }
@@ -53,6 +71,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: false,
+          code: 'FILE_TOO_LARGE',
           message: `Video size exceeds maximum allowed limit of 60 MB (Received: ${(size / (1024 * 1024)).toFixed(2)} MB)`,
         },
         { status: 400 }
@@ -69,7 +88,7 @@ export async function POST(req: NextRequest) {
     const reelId = randomUUID();
     const target = await generateSupabaseUploadUrl({
       filename,
-      mimeType,
+      mimeType: normalizedMime,
       sizeBytes: size,
       ownerType,
       ownerId,
@@ -83,6 +102,11 @@ export async function POST(req: NextRequest) {
         uploadUrl: target.uploadUrl,
         fileUrl: target.fileUrl,
         path: target.path,
+        bucket: target.bucket,
+        token: target.token,
+        tusUrl: target.tusUrl,
+        tusHeaders: target.tusHeaders,
+        tusMetadata: target.tusMetadata,
         headers: target.headers,
         expiresInSeconds: target.expiresInSeconds,
         maxSizeBytes: target.maxSizeBytes,
@@ -91,9 +115,11 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: any) {
     console.error('[reels/upload-url POST]', error);
+    const status = error instanceof SupabaseStorageError ? error.status : 500;
+    const code = error instanceof SupabaseStorageError ? error.code : 'UPLOAD_URL_FAILED';
     return NextResponse.json(
-      { success: false, message: error?.message || 'Could not generate upload URL' },
-      { status: 500 }
+      { success: false, code, message: error?.message || 'Could not generate upload URL' },
+      { status }
     );
   }
 }

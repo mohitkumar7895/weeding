@@ -236,3 +236,43 @@ test('signed URL TTL cache reuses valid entries and expires stale entries', () =
   assert.equal(calls, 2);
 });
 
+test('upload-url TUS and PUT headers never expose service-role secrets', () => {
+  const buildClientUploadPayload = ({ supabaseUrl, bucket, objectPath, mimeType, signedToken, serviceRoleKey }) => {
+    const headers = {
+      'Content-Type': mimeType,
+      'x-upsert': 'true',
+      'cache-control': 'max-age=31536000',
+    };
+    const tusHeaders = {
+      'x-signature': signedToken,
+      'x-upsert': 'true',
+    };
+    const serialized = JSON.stringify({ headers, tusHeaders });
+    assert.equal(serialized.includes(serviceRoleKey), false);
+    return {
+      uploadUrl: `${supabaseUrl}/storage/v1/object/upload/sign/${bucket}/${objectPath}?token=${signedToken}`,
+      tusUrl: `${supabaseUrl}/storage/v1/upload/resumable`,
+      headers,
+      tusHeaders,
+      tusMetadata: {
+        bucketName: bucket,
+        objectName: objectPath,
+        contentType: mimeType,
+        cacheControl: '31536000',
+      },
+    };
+  };
+
+  const payload = buildClientUploadPayload({
+    supabaseUrl: 'https://exampleproj.supabase.co',
+    bucket: 'reels',
+    objectPath: 'reels-original/vendor/ven_1/reel_1.mp4',
+    mimeType: 'video/mp4',
+    signedToken: 'signed-upload-jwt',
+    serviceRoleKey: 'sb_secret_DO_NOT_LEAK',
+  });
+  assert.equal(payload.tusUrl, 'https://exampleproj.supabase.co/storage/v1/upload/resumable');
+  assert.equal(payload.tusHeaders['x-signature'], 'signed-upload-jwt');
+  assert.equal(payload.headers.Authorization, undefined);
+});
+

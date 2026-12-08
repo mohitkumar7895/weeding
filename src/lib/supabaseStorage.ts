@@ -107,9 +107,28 @@ export interface SupabaseUploadTarget {
   fileUrl: string;
   path: string;
   bucket: string;
+  token: string;
+  tusUrl: string;
+  tusHeaders: Record<string, string>;
+  tusMetadata: {
+    bucketName: string;
+    objectName: string;
+    contentType: string;
+    cacheControl: string;
+  };
   headers: Record<string, string>;
   expiresInSeconds: number;
   maxSizeBytes: number;
+}
+
+export class SupabaseStorageError extends Error {
+  code: string;
+  status: number;
+  constructor(message: string, code = 'STORAGE_ERROR', status = 502) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
 }
 
 export async function generateSupabaseUploadUrl(params: {
@@ -123,19 +142,31 @@ export async function generateSupabaseUploadUrl(params: {
   const { filename, mimeType, sizeBytes } = params;
   const config = getSupabaseConfig();
   if (!config.isConfigured) {
-    throw new Error('Supabase storage credentials are not configured.');
+    throw new SupabaseStorageError(
+      'Supabase storage credentials are not configured.',
+      'STORAGE_NOT_CONFIGURED',
+      500
+    );
   }
   const normalizedMime = (mimeType || '').toLowerCase().trim();
 
   if (!sizeBytes || sizeBytes <= 0) {
-    throw new Error('Valid sizeBytes is required');
+    throw new SupabaseStorageError('Valid sizeBytes is required', 'INVALID_SIZE', 400);
   }
   if (sizeBytes > MAX_PORTFOLIO_VIDEO_SIZE) {
     const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1);
-    throw new Error(`File size (${sizeMb} MB) exceeds maximum allowed limit of 60 MB.`);
+    throw new SupabaseStorageError(
+      `File size (${sizeMb} MB) exceeds maximum allowed limit of 60 MB.`,
+      'FILE_TOO_LARGE',
+      400
+    );
   }
   if (!ALLOWED_PORTFOLIO_VIDEO_MIMES.includes(normalizedMime)) {
-    throw new Error(`Unsupported video format "${mimeType}". Allowed formats: MP4, WebM, MOV, QuickTime.`);
+    throw new SupabaseStorageError(
+      `Unsupported video format "${mimeType}". Allowed formats: MP4, WebM, MOV, QuickTime.`,
+      'UNSUPPORTED_MIME',
+      400
+    );
   }
 
   const reelId = sanitizePathSegment(params.reelId || '') || randomUUID();
@@ -151,38 +182,60 @@ export async function generateSupabaseUploadUrl(params: {
   });
 
   const client = getSupabaseStorageClient();
-  const expiresInSeconds = 900; // 15 mins
+  const expiresInSeconds = 7200; // Supabase signed upload URLs stay valid for 2 hours
 
-  let uploadUrl = '';
   const headers: Record<string, string> = {
     'Content-Type': normalizedMime,
+    'x-upsert': 'true',
+    'cache-control': 'max-age=31536000',
   };
+
+  let uploadUrl = '';
+  let token = '';
+  let signedErrorMessage = '';
 
   try {
     const { data, error } = await client.storage
       .from(config.bucket)
-      .createSignedUploadUrl(path);
+      .createSignedUploadUrl(path, { upsert: true });
 
     if (!error && data?.signedUrl) {
       uploadUrl = data.signedUrl.startsWith('http')
         ? data.signedUrl
         : `${config.url}/storage/v1${data.signedUrl}`;
+      token = String(data.token || '').trim();
+      if (!token) {
+        try {
+          token = new URL(uploadUrl).searchParams.get('token') || '';
+        } catch {}
+      }
+    } else if (error) {
+      signedErrorMessage = error.message || 'Unknown Supabase signed upload error';
     }
   } catch (err: any) {
-    console.warn('[supabaseStorage] createSignedUploadUrl failed:', err?.message);
+    signedErrorMessage = err?.message || 'Failed reaching Supabase Storage';
   }
 
-  // Never expose SUPABASE_SERVICE_ROLE_KEY to clients; only allow anonKey fallback if signed upload is unavailable
-  if (!uploadUrl) {
-    if (!config.anonKey) {
-      throw new Error('Could not generate signed upload URL for storage.');
-    }
-    uploadUrl = `${config.url}/storage/v1/object/${config.bucket}/${path}`;
-    headers['apikey'] = config.anonKey;
-    headers['Authorization'] = `Bearer ${config.anonKey}`;
+  // Never mask dead hostnames / DNS NXDOMAIN / failed signed upload creation with a bogus 200 OK URL.
+  if (!uploadUrl || !token) {
+    const hostUnreachable = /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|getaddrinfo|network/i.test(
+      signedErrorMessage
+    );
+    throw new SupabaseStorageError(
+      hostUnreachable
+        ? `Supabase storage endpoint (${config.url}) is unreachable: ${signedErrorMessage}. Check SUPABASE_URL in production environment.`
+        : `Could not generate Supabase signed upload URL: ${signedErrorMessage || 'missing token'}.`,
+      hostUnreachable ? 'STORAGE_UNREACHABLE' : 'SIGNED_UPLOAD_FAILED',
+      502
+    );
   }
 
   const fileUrl = getPublicStorageUrl(path);
+  const tusUrl = `${config.url}/storage/v1/upload/resumable`;
+  const tusHeaders: Record<string, string> = {
+    'x-signature': token,
+    'x-upsert': 'true',
+  };
 
   return {
     reelId,
@@ -190,6 +243,15 @@ export async function generateSupabaseUploadUrl(params: {
     fileUrl,
     path,
     bucket: config.bucket,
+    token,
+    tusUrl,
+    tusHeaders,
+    tusMetadata: {
+      bucketName: config.bucket,
+      objectName: path,
+      contentType: normalizedMime,
+      cacheControl: '31536000',
+    },
     headers,
     expiresInSeconds,
     maxSizeBytes: MAX_PORTFOLIO_VIDEO_SIZE,
